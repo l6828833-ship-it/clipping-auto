@@ -45,6 +45,19 @@ test("empty first pass is retried and the returned clips can be used", async (t)
   assert.equal(result.highlights[0].title, "A complete story");
 });
 
+test("keeps a timed result when the model writes clock timestamps and optional fields differently", async (t) => {
+  const inference = t.mock.method(globalThis, "fetch", async () => modelReply({
+    highlights: [{
+      title: "A complete story", start_time: "00:01.5", end: "0:22",
+      evidence: " Speech ", montage: null, kind: null,
+    }],
+  }));
+  const result = await caller.gemini.detectHighlights({ ...input, videoDuration: 24 });
+  assert.equal(result.highlights[0].startTime, 1.5);
+  assert.equal(result.highlights[0].endTime, 22);
+  assert.equal(inference.mock.callCount(), 1);
+});
+
 test("a video just under 20 minutes keeps valid window results after a malformed main pass", async (t) => {
   const words = Array.from({ length: 1800 }, (_, index) => ({
     word: index % 12 === 11 ? "story." : "word",

@@ -179,7 +179,7 @@ async function processJob({ id, videoId, url: jobLink, kind, range, analysisOnly
     if (audio && transcribe === true) {
       await request(`${id}/transcribing`);
       try {
-        await sendTranscript(id, videoId, info, await transcribeHere(id, filepath, language));
+        await sendTranscript(id, videoId, info, await transcribeHere(id, filepath, language, info.duration));
         return;
       } catch (error) {
         if (/rejected|no longer has/i.test(error.message)) throw error;

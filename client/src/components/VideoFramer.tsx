@@ -711,8 +711,8 @@ export function CropView({
   const gamePanel = (region: SourceRegion): React.CSSProperties => {
     const pictureAspect = natural.w * region.w / (natural.h * region.h);
     const panelAspect = 1080 / 960;
-    const width = Math.min(1, pictureAspect / panelAspect);
-    const height = Math.min(1, panelAspect / pictureAspect);
+    const width = Math.max(1, pictureAspect / panelAspect);
+    const height = Math.max(1, panelAspect / pictureAspect);
     return {
       width: `${100 * width}%`, height: `${100 * height}%`,
       left: `${50 * (1 - width)}%`, top: `${50 * (1 - height)}%`,

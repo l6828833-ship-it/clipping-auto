@@ -15,7 +15,7 @@ import { AI_VIDEO_STYLES, OWNABLE_CAPTION_FIELDS, VIDEO_STYLES, VIDEO_STYLE_IDS,
 import { cutSeconds, detectCuts, keepExpression, normaliseCuts, shiftTimed } from "../server/cuts.mjs";
 import { buildClipStylePrompt, buildHighlightPrompts, buildJudgePrompt, clipCountFor, countOnPeaks, detectTextLanguage, filterSpeechHighlights, formatTimedTranscript, replayPeaks, snapHighlights, transcriptLines, transcriptWindows } from "../server/highlights.mjs";
 import { buildAssFile, cleanWord, DEFAULT_CAPTION_STYLE, CAPTION_PRESET_IDS } from "../shared/captions.mjs";
-import { MAX_ANALYSIS_RANGE_SECONDS, wordsWithinRange } from "../shared/analysis-range.mjs";
+import { MAX_ANALYSIS_RANGE_SECONDS, MAX_FULL_VIDEO_SECONDS, parseAnalysisTime, wordsWithinRange } from "../shared/analysis-range.mjs";
 import { registerReelRoutes } from "../server/reels.mjs";
 import { registerNativeYouTube } from "../server/native-youtube.mjs";
 import { readSupabaseAuthConfig, registerSupabaseAuth } from "../server/supabase-auth.mjs";
@@ -1298,13 +1298,14 @@ async function localWhisperWords(audioPath, language = "auto", signal, onProgres
   console.log(`[Whisper] Finished self-hosted transcription (${parsed.model ?? WHISPER_MODEL}), ${words.length} timed words`);
   return { text: typeof parsed.text === "string" ? parsed.text.trim() : "", words, language: parsed.language };
 }
-async function transcribeWords(audioPath, language = "auto", signal, onProgress, { keywords = [] } = {}) {
+async function transcribeWords(audioPath, language = "auto", signal, onProgress, { keywords = [], workerTranscription } = {}) {
   signal?.throwIfAborted();
-  if (speechProvider() !== "groq") return localWhisperWords(audioPath, language, signal, onProgress);
+  if (speechProvider(language) !== "groq") return localWhisperWords(audioPath, language, signal, onProgress);
   const progress = fraction => onProgress?.({ stage: "transcribing", progress: fraction });
   progress(0);
+  let hosted;
   try {
-    return await groqWords({
+    hosted = await groqWords({
       audioPath, language, ffmpeg: await findFfmpeg(), workDirectory: systemTmpdir(),
       signal, keywords, onProgress: progress,
     });
@@ -1313,6 +1314,12 @@ async function transcribeWords(audioPath, language = "auto", signal, onProgress,
     console.warn("[STT] Groq transcription failed:", error.status ?? error.name);
     throw error instanceof GroqTranscriptionError ? error : new GroqTranscriptionError();
   }
+  if (hosted.localLanguage) {
+    signal?.throwIfAborted();
+    const transcript = await workerTranscription?.(hosted.localLanguage);
+    return transcript ?? localWhisperWords(audioPath, hosted.localLanguage, signal, onProgress);
+  }
+  return hosted;
 }
 var FFMPEG_MISSING = "ffmpeg is not installed on the server. Install it with `winget install Gyan.FFmpeg` (or your package manager) and restart the dev server.";
 function q(value) {
@@ -1587,52 +1594,43 @@ function cleanTimedWords(words) {
   ).map((w) => ({ word: w.word.trim(), start: w.start, end: w.end }));
 }
 
-/**
- * A selected part of a YouTube video, fetched by the download worker and,
- * when local transcription is selected and CLIP_MAKER_WORKER_TRANSCRIBE is
- * enabled,
- * transcribed on the worker's own machine. Returns the download (with
- * `rangeOffset`, the time its audio starts at), or null to use the server's
- * own path.
- *
- * Before this, the server downloaded the part as a 360p video through the
- * worker (11 minutes for 15 minutes of a 6.5-hour video, past the 10-minute
- * stall limit) and then ran Whisper on its own 4 vCPUs.
- */
-async function rangeAudioFromWorker(url, range, tmpDir, language, { signal, reportStage, reportProgress }) {
-  /* YouTube by its ID; Kick and Twitch by their link, when the worker takes
-   * links. Whisper on this server's 4 vCPUs left no CPU for answering
-   * requests: the host turned pages away with 429 for minutes. */
+/** Fetch audio or timed words through the worker. Word times for a selected
+ * excerpt are relative to its start. */
+async function audioFromWorker(url, range, workerAudio, language, {
+  signal, reportStage, reportProgress, transcribe, fullDuration, prefetch = true
+}) {
   const videoId = youtubeSourceId(url);
   const link = videoId ? null : workerLink(url);
   if (!(videoId || (link && workerTakesLinks())) || !youtubeWorkerAlive()) return null;
-  const transcribe = process.env.CLIP_MAKER_WORKER_TRANSCRIBE !== "0" && speechProvider() === "local";
-  /* Frames for visual analysis need the video too. The worker takes one job
-   * at a time, so this queues behind the audio and is usually ready, or
-   * nearly, when the highlights are chosen. */
-  openAnalysisRange(url, range).catch((error) =>
-    console.warn(`[AI] Background download of the selected part failed: ${String(error?.message ?? error).slice(0, 160)}`));
+  if (!range && !(fullDuration > 0 && fullDuration <= MAX_FULL_VIDEO_SECONDS)) return null;
+  // For Kick and Twitch, a full video is the known range from zero.
+  const workerRange = range ?? (link ? { start: 0, end: fullDuration } : null);
+  if (range && prefetch) {
+    openAnalysisRange(url, range).catch((error) =>
+      console.warn(`[AI] Background download of the selected part failed: ${String(error?.message ?? error).slice(0, 160)}`));
+  }
   let stage = "downloading";
   let progress = 0;
-  const workerAudio = path3.join(tmpDir, "worker-range.mp3");
   const name = videoId ?? new URL(link).hostname;
   try {
     const metadata = await downloadWithYouTubeWorker(videoId, workerAudio, {
       sourceUrl: link ?? undefined,
-      kind: "audio", range: { start: range.start, duration: range.end - range.start }, language, transcribe, signal,
+      kind: "audio", range: workerRange ? { start: workerRange.start, duration: workerRange.end - workerRange.start } : undefined,
+      language, transcribe, signal,
       onAlive: () => stage === "transcribing" ? reportProgress({ stage, progress }) : reportStage(stage),
       onTranscribing: (value) => {
+        if (stage !== "transcribing") reportStage("transcribing");
         stage = "transcribing";
         if (value != null) progress = value;
         reportProgress({ stage, progress });
       },
     });
     if (!metadata) return null;
-    console.log(`[Extract] The download worker sent ${metadata.transcript ? "a transcript" : "audio"} for ${Math.round(range.end - range.start)} s of ${name}.`);
-    return { audioPath: workerAudio, metadata, rangeOffset: range.start };
+    console.log(`[Extract] The download worker sent ${metadata.transcript ? "a transcript" : "audio"} for ${name}${range ? ` (${Math.round(range.end - range.start)}s)` : ""}.`);
+    return { audioPath: workerAudio, metadata, rangeOffset: range?.start };
   } catch (error) {
     signal?.throwIfAborted();
-    console.warn(`[Extract] The download worker couldn’t supply the selected part: ${String(error?.message ?? error).slice(0, 200)}`);
+    console.warn(`[Extract] The download worker couldn’t supply the audio: ${String(error?.message ?? error).slice(0, 200)}`);
     return null;
   }
 }
@@ -1687,17 +1685,23 @@ async function transcribeSource(input, reportStage = () => {}, { signal, reportM
   try {
     signal?.throwIfAborted();
     reportStage("downloading");
+    // Metadata can select the Darija model. Generic Arabic leaves Auto free
+    // to recognise speech in another language within the video.
+    const speechLanguage = input.language === "auto" && language === "ar-ma" ? language : input.language;
+    const allowWorkerWhisper = process.env.CLIP_MAKER_WORKER_TRANSCRIBE !== "0";
+    const transcribeOnWorker = allowWorkerWhisper && (speechProvider(speechLanguage) === "local"
+      || (input.language === "auto" && /^ar\b/.test(language)));
+    const workerOptions = { signal, reportStage, reportProgress };
     let audioPath;
     try {
-      const download = analysisRange ? await (async () => {
-        const fromWorker = await rangeAudioFromWorker(url, analysisRange, tmpDir, input.language, { signal, reportStage, reportProgress });
-        if (fromWorker) {
-          const fullDuration = fromWorker.metadata?.duration;
-          if (Number.isFinite(fullDuration) && fullDuration > analysisRange.start) {
-            analysisRange = { ...analysisRange, end: Math.min(analysisRange.end, fullDuration) };
-          }
-          return fromWorker;
-        }
+      const fromWorker = analysisRange || transcribeOnWorker
+        ? await audioFromWorker(url, analysisRange, path3.join(tmpDir, "worker-source.mp3"), speechLanguage, {
+          ...workerOptions, transcribe: transcribeOnWorker, fullDuration: meta.duration
+        }) : null;
+      if (fromWorker && analysisRange && Number.isFinite(fromWorker.metadata.duration) && fromWorker.metadata.duration > analysisRange.start) {
+        analysisRange = { ...analysisRange, end: Math.min(analysisRange.end, fromWorker.metadata.duration) };
+      }
+      const download = fromWorker ?? (analysisRange ? await (async () => {
         const media = await openAnalysisRange(url, analysisRange);
         signal?.throwIfAborted();
         analysisRange = { ...analysisRange, end: analysisRange.start + media.length };
@@ -1708,7 +1712,7 @@ async function transcribeSource(input, reportStage = () => {}, { signal, reportM
           "-t", String(media.length), "-map", "0:a:0", "-ac", "1", "-ar", "16000", "-y", audioPath
         ], { timeout: 120000, signal, killSignal: "SIGKILL" });
         return { audioPath, metadata: media.sourceInfo };
-      })() : await downloadSourceAudio(url, tmpDir, language, () => reportStage("transcribing"), signal);
+      })() : await downloadSourceAudio(url, tmpDir, language, () => reportStage("transcribing"), signal));
       audioPath = download.audioPath;
       if (download.metadata) {
         const { title, duration, uploader, language: sourceLanguage } = download.metadata;
@@ -1751,11 +1755,16 @@ async function transcribeSource(input, reportStage = () => {}, { signal, reportM
     }
     reportStage("transcribing");
     try {
-      // YouTube metadata is useful for finding captions, but "ar" must not
-      // turn the user's Auto choice into forced Arabic on English passages.
-      const speechLanguage = input.language === "auto" && language === "ar-ma" ? language : input.language;
-      const { text, words, language: detectedLanguage } = await transcribeWords(audioPath, speechLanguage, signal, reportProgress,
-        { keywords: transcriptionKeywords(meta.title, meta.uploader) });
+      const workerTranscription = allowWorkerWhisper && !transcribeOnWorker ? async (locale) => {
+        const result = await audioFromWorker(url, analysisRange, path3.join(tmpDir, "worker-detected.mp3"), locale, {
+          ...workerOptions, transcribe: true, fullDuration: meta.duration, prefetch: false
+        });
+        return result?.metadata.transcript;
+      } : undefined;
+      // Worker and local transcripts here both start at zero in the requested audio.
+      const { text, words, language: detectedLanguage } = await transcribeWords(audioPath,
+        input.language === "auto" && language === "ar-ma" ? language : speechLanguage, signal, reportProgress,
+        { keywords: transcriptionKeywords(meta.title, meta.uploader), workerTranscription });
       if (input.language === "auto" && detectedLanguage) language = detectedLanguage;
       if (text && words.length) {
         if (!analysisRange) return result("whisper", text, words);
@@ -2178,29 +2187,44 @@ function aiParseJSON(response) {
 }
 
 // server/routers/gemini.ts
+const highlightTime = z2.preprocess(value => {
+  if (typeof value !== "string" || !value.includes(":")) return value;
+  const match = /^(\d+(?::\d{1,2}){1,2})(\.\d+)?$/.exec(value.trim());
+  const seconds = match ? parseAnalysisTime(match[1]) : null;
+  return seconds == null ? value : seconds + Number(match[2] ?? 0);
+}, z2.union([z2.number(), z2.string().trim().min(1)]).pipe(z2.coerce.number().finite()));
 var HighlightSchema = z2.object({
-  id: z2.coerce.number().optional(),
+  id: z2.coerce.number().optional().catch(void 0),
   title: z2.string(),
-  startTime: z2.union([z2.number(), z2.string().trim().min(1)]).pipe(z2.coerce.number().finite()),
-  endTime: z2.union([z2.number(), z2.string().trim().min(1)]).pipe(z2.coerce.number().finite()),
+  startTime: highlightTime,
+  endTime: highlightTime,
   engagementScore: z2.coerce.number().catch(75),
-  kind: z2.string().optional(),
-  montage: z2.string().optional(),
-  hook: z2.string().optional(),
-  payoff: z2.string().optional(),
+  kind: z2.string().optional().catch(void 0),
+  montage: z2.string().optional().catch(void 0),
+  hook: z2.string().optional().catch(void 0),
+  payoff: z2.string().optional().catch(void 0),
   reason: z2.string().catch(""),
-  evidence: z2.enum(["speech", "visual"]).default("speech")
+  evidence: z2.preprocess(value => typeof value === "string" ? value.trim().toLowerCase() : value,
+    z2.enum(["speech", "visual"]).default("speech"))
 });
 function parseHighlightAnswer(response, pass) {
   try {
     const result = aiParseJSON(response);
     const items = Array.isArray(result) ? result : result?.highlights;
+    const invalid = new Set();
     const highlights = (Array.isArray(items) ? items : []).flatMap(item => {
-      const candidate = HighlightSchema.safeParse(item);
-      return candidate.success ? [candidate.data] : [];
+      const candidate = HighlightSchema.safeParse(item && typeof item === "object" ? {
+        ...item,
+        startTime: item.startTime ?? item.start_time ?? item.start,
+        endTime: item.endTime ?? item.end_time ?? item.end
+      } : item);
+      if (candidate.success) return [candidate.data];
+      for (const issue of candidate.error.issues) invalid.add(issue.path[0] ?? "candidate");
+      return [];
     });
     if (highlights.length) return { ...result, highlights };
-    console.warn(`[AI] ${pass} returned no usable candidates (received=${Array.isArray(items) ? items.length : 0}).`);
+    const received = Array.isArray(items) ? items.length : 0;
+    console.warn(`[AI] ${pass} returned no usable candidates (received=${received}${invalid.size ? `, invalid fields=${[...invalid].join(",")}` : ""}).`);
   } catch {
     console.warn(`[AI] ${pass} returned an unreadable candidate list.`);
   }
@@ -2384,6 +2408,39 @@ Return exactly this JSON:
 Rules: return exactly 3 highlights sorted from strongest to weakest. Every endTime must be no more than 15 seconds after its startTime.`
       : prompts.user;
     try {
+      const languageRule = titleLanguageInstruction(input.titleLanguage, input.transcript);
+      /* A long video is also searched part by part, all parts at once, so
+       * moments deep in the video get the same attention as the start. */
+      const parts = rankingMode ? [] : transcriptWindows(lines, { duration: analysisDuration, minSeconds: 900 });
+      const perPart = parts.length ? Math.min(6, Math.max(3, Math.ceil(targetCount * 2 / parts.length) + 1)) : 0;
+      const searchPart = async (part) => {
+        const from = part[0].start, to = part[part.length - 1].end;
+        const p = buildHighlightPrompts({
+          transcript: formatTimedTranscript(part),
+          timed: true,
+          videoDuration: analysisDuration,
+          peaks: peaks.filter(pk => pk.end > from && pk.start < to),
+          chapters: chapters.filter(c => c.start >= from && c.start < to),
+          count: perPart,
+          videoTitle: input.sourceTitle ?? "",
+          channel: input.channel ?? ""
+        });
+        const { response: answer } = await aiAnswer({
+          model: aiModel(),
+          messages: [
+            { role: "system", content: `${p.system}\n${languageRule}` },
+            { role: "user", content: `This is one part of a longer video, from ${Math.floor(from)}s to ${Math.ceil(to)}s. Choose only from this part.\n\n${p.user}\n\n${languageRule}` }
+          ],
+          deadline: deadline - 70000,
+          temperature: 0.4,
+          max_tokens: 8192
+        });
+        return parseHighlightAnswer(answer, "Transcript window").highlights.map(clip => ({ ...clip, evidence: "speech" }));
+      };
+      const partsJob = Promise.all(parts.map(part => searchPart(part).catch(error => {
+        console.warn(`[AI] Part ${Math.floor(part[0].start)}s: ${String(error?.message ?? error).slice(0, 160)}`);
+        return [];
+      })));
       let media = null;
       let visualWarning = "";
       if (video && !rankingMode) {
@@ -2423,7 +2480,6 @@ Rules: return exactly 3 highlights sorted from strongest to weakest. Every endTi
       if (!media && transcript.trim().length < 10) {
         throw new TRPCError3({ code: "PRECONDITION_FAILED", message: "No usable speech or video frames were available. Upload a video excerpt for visual analysis, or choose clip times manually." });
       }
-      const languageRule = titleLanguageInstruction(input.titleLanguage, input.transcript);
       const messages = media ? [
         { role: "system", content: `${MEDIA_EDITOR_RULES}\n${languageRule}` },
         { role: "user", content: [
@@ -2434,38 +2490,6 @@ Rules: return exactly 3 highlights sorted from strongest to weakest. Every endTi
         { role: "system", content: `${systemPrompt}\n${languageRule}` },
         { role: "user", content: `${userPrompt}\n\n${languageRule}` }
       ];
-      /* A long video is also searched part by part, all parts at once, so
-       * moments deep in the video get the same attention as the start. */
-      const parts = rankingMode ? [] : transcriptWindows(lines, { duration: analysisDuration, minSeconds: 900 });
-      const perPart = parts.length ? Math.min(6, Math.max(3, Math.ceil(targetCount * 2 / parts.length) + 1)) : 0;
-      const searchPart = async (part) => {
-        const from = part[0].start, to = part[part.length - 1].end;
-        const p = buildHighlightPrompts({
-          transcript: formatTimedTranscript(part),
-          timed: true,
-          videoDuration: analysisDuration,
-          peaks: peaks.filter(pk => pk.end > from && pk.start < to),
-          chapters: chapters.filter(c => c.start >= from && c.start < to),
-          count: perPart,
-          videoTitle: input.sourceTitle ?? "",
-          channel: input.channel ?? ""
-        });
-        const { response: answer } = await aiAnswer({
-          model: aiModel(),
-          messages: [
-            { role: "system", content: `${p.system}\n${languageRule}` },
-            { role: "user", content: `This is one part of a longer video, from ${Math.floor(from)}s to ${Math.ceil(to)}s. Choose only from this part.\n\n${p.user}\n\n${languageRule}` }
-          ],
-          deadline: deadline - 70000,
-          temperature: 0.4,
-          max_tokens: 8192
-        });
-        return parseHighlightAnswer(answer, "Transcript window").highlights.map(clip => ({ ...clip, evidence: "speech" }));
-      };
-      const partsJob = Promise.all(parts.map(part => searchPart(part).catch(error => {
-        console.warn(`[AI] Part ${Math.floor(part[0].start)}s: ${String(error?.message ?? error).slice(0, 160)}`);
-        return [];
-      })));
       const mainJob = aiAnswer({
         model: aiModel(),
         messages,
@@ -2477,29 +2501,27 @@ Rules: return exactly 3 highlights sorted from strongest to weakest. Every endTi
         max_tokens: 8192
       });
       /* With parts to fall back on, a failed whole-video pass is not fatal. */
-      const [main, partFound] = await Promise.all([
-        parts.length || (media && transcript.trim().length >= 10) ? mainJob.catch(error => {
-          console.warn(`[AI] Whole-video pass failed (status=${error?.status ?? error?.name ?? "unknown"}). Trying remaining analysis paths.`);
-          return null;
-        }) : mainJob,
-        partsJob
-      ]);
+      const main = await (parts.length || (media && transcript.trim().length >= 10) ? mainJob.catch(error => {
+        console.warn(`[AI] Whole-video pass failed (status=${error?.status ?? error?.name ?? "unknown"}). Trying remaining analysis paths.`);
+        return null;
+      }) : mainJob);
       const response = main?.response;
       const modelUsed = main?.modelUsed ?? aiModel();
       console.log(`[AI] Highlights analysed by ${modelUsed}${parts.length ? ` (and ${parts.length} parts)` : ""}.`);
       let parsed = response ? parseHighlightAnswer(response, "Whole-video analysis") : { highlights: [] };
-      if (media && !parsed.highlights.length && transcript.trim().length < 10 && deadline - Date.now() > 60_000) {
+      const retryVisual = media && !parsed.highlights.length && (response || transcript.trim().length < 10) && deadline - Date.now() > 65_000;
+      if (retryVisual) {
         try {
           const { response: retry } = await aiAnswer({
             model: aiModel(),
             messages: [
               { role: "system", content: `${MEDIA_EDITOR_RULES}\n${languageRule}` },
               { role: "user", content: [
-                { type: "text", text: `Find up to ${targetCount} complete visible actions in these frames. Duration: ${media.duration}s. There is no usable dialogue. Return {"highlights":[{"title":"...","reason":"...","startTime":0,"endTime":10,"engagementScore":80,"evidence":"visual"}]}. Use seconds on the displayed timeline. The numbers in the example show the format only.` },
+                { type: "text", text: `Find up to ${Math.min(targetCount, 4)} complete visible actions in these frames. Duration: ${media.duration}s. This pass uses frames only. Return {"highlights":[{"title":"...","reason":"...","startTime":0,"endTime":10,"engagementScore":80,"evidence":"visual"}]}. The numbers in the example show the format only. For each actual candidate use numeric seconds from the frame labels and include a frame within its interval. Return an empty list if the frames show no complete action.` },
                 ...frameContent(media.frames),
               ] },
             ],
-            deadline: deadline - 45_000,
+            deadline: Math.min(deadline - 45_000, Date.now() + 25_000),
             max_tokens: 4096,
           });
           parsed = parseHighlightAnswer(retry, "Visual recovery pass");
@@ -2507,7 +2529,7 @@ Rules: return exactly 3 highlights sorted from strongest to weakest. Every endTi
           console.warn(`[AI] Visual recovery failed (status=${error?.status ?? error?.name ?? "unknown"}).`);
         }
       }
-      const fromParts = partFound.flat();
+      const fromParts = (await partsJob).flat();
       const highlights = [...parsed.highlights, ...fromParts];
       /* Land every clip on real speech boundaries and drop overlapping picks. */
       const duration = media?.duration || analysisDuration;
@@ -2530,6 +2552,9 @@ Rules: return exactly 3 highlights sorted from strongest to weakest. Every endTi
         } catch {
           visualWarning = "Visual clip verification did not finish. Only supported spoken clips are shown; retry to check visual moments.";
         }
+      }
+      if (!visualWarning && !verified.length && (retryVisual || visual.length)) {
+        visualWarning = "No visual highlights could be confirmed. These suggestions use speech.";
       }
       // Deduplicate the combined list without moving visual events to speech.
       const pool = snapHighlights([...snapped, ...verified], [], {
@@ -2608,7 +2633,7 @@ Rules: return exactly 3 highlights sorted from strongest to weakest. Every endTi
           console.warn(`[AI] Extra highlight pass failed: ${String(error?.message ?? error).slice(0, 160)}`);
         }
       }
-      console.log(`[AI] Highlight candidates=${highlights.length} (parts=${parts.length}, fromParts=${fromParts.length}), supported=${spoken.length + visual.length}, verifiedVisual=${verified.length}, judged=${judged}, extra=${added}, selected=${ordered.length}, target=${targetCount}`);
+      console.log(`[AI] Highlight candidates=${highlights.length} (parts=${parts.length}, fromParts=${fromParts.length}), supported=${spoken.length + visual.length}, frames=${media?.frames.length ?? 0}, visualCandidates=${visual.length}, verifiedVisual=${verified.length}, judged=${judged}, extra=${added}, selected=${ordered.length}, target=${targetCount}`);
       if (ordered.length === 0) {
         throw new TRPCError3({
           code: "PRECONDITION_FAILED",
@@ -3728,7 +3753,9 @@ async function hostVideo(opts) {
     const meta = await probeMedia(outPath).catch(() => ({ duration: 0, width: 0, height: 0 }));
     /* Source quality logging and warning */
     const isLowRes = meta.width > 0 && meta.height > 0 && (meta.width < 1280 || meta.height < 720);
-    if (isLowRes) {
+    if (typeof opts.videoId === "string" && /^src[0-9a-f]{10}$/.test(opts.videoId)) {
+      console.log(`[Host] Visual analysis copy: ${meta.width}x${meta.height} for ${opts.videoId}.`);
+    } else if (isLowRes) {
       console.warn(
         `[Host] ⚠️ Low-quality source: ${meta.width}x${meta.height} for video ${opts.videoId}. ` +
         `Vertical exports will be upscaled and may appear soft. For sharp results, upload a 1080p+ source directly.`
@@ -4073,7 +4100,9 @@ async function analyseFraming(hostedPath, startInFile, duration, mode) {
  */
 function gamingFraming(result) {
   const timeline = result.gamingTimeline;
-  const gaming = timeline ? gamingSplitPlan([timeline.facecam], result.width, result.height, { minShare: 0.12 }) : null;
+  const gaming = timeline ? gamingSplitPlan([timeline.facecam], result.width, result.height, {
+    minShare: 0.12, picture: timeline.picture
+  }) : null;
   if (!gaming) return { found: false, gaming: null, segments: [], width: result.width, height: result.height };
   const segments = timeline.runs
     .filter((run) => Number.isFinite(run.start) && Number.isFinite(run.end) && run.end > run.start)
@@ -4158,7 +4187,7 @@ async function renderClipFromHostedNow(opts) {
   const segmentKey = segments.length > 1 || moving ? crypto2.createHash("sha1").update(JSON.stringify(segments)).digest("hex").slice(0, 8) : "static";
   const styleKey = styleId === "normal" ? null : {
     style: styleId, bg: opts.layout.backgroundPath ? path5.basename(opts.layout.backgroundPath) : null, people: opts.layout.people ?? null,
-    ...(opts.layout.gaming ? { gaming: opts.layout.gaming } : {}),
+    ...(opts.layout.gaming ? { gaming: opts.layout.gaming, fillPanels: true } : {}),
     ...(smartDual ? { pairs: segments.filter((seg) => seg.dual || seg.split).map((seg) => [seg.start, seg.end, seg.dual ?? "split"]) } : {})
   };
   const effectsKey = scale !== 1 || overlays.length || cuts.length || styleKey

@@ -758,15 +758,21 @@ def main() -> None:
     if language is None:
         engine = Engine(pick_model(locale, None, default_model))
         language = detect_language(engine, audio, spans)
-        # "Auto-detect" on Moroccan speech: Whisper says only "Arabic", which
-        # picked the slow general model and turned Darija into formal Arabic.
+        # A general model can report only Arabic, and the small Darija model
+        # can miss dialect words. Probe with the same model we use to write
+        # Darija, reusing it if the sample confirms the dialect.
         if language == "ar" and locale == "auto" and os.environ.get("WHISPER_DETECT_DARIJA", "1") != "0":
-            try:
-                darija_engine = Engine(DARIJA_FINETUNE)
-                if sounds_darija(darija_engine, audio, spans):
-                    locale, engine = "ar-ma", darija_engine
-            except Exception as exc:
-                log(f"whisper: Darija check failed, keeping Arabic: {exc}")
+            engine = None
+            preferred = pick_model("ar-ma", language, default_model)
+            for probe_model in dict.fromkeys((preferred, DARIJA_FINETUNE)):
+                try:
+                    probe = Engine(probe_model)
+                    if sounds_darija(probe, audio, spans):
+                        locale, engine = "ar-ma", probe
+                    del probe
+                    break
+                except Exception as exc:
+                    log(f"whisper: dialect check with {probe_model} failed: {exc}")
     model_name = pick_model(locale, language, default_model)
     if engine is None or engine.name != model_name:
         try:

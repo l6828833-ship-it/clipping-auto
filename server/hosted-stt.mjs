@@ -1,6 +1,6 @@
-/** Groq word-timed speech recognition. The app's GPT configuration is
- * independent. GROQ_API_KEY opts in, or CLIP_MAKER_TRANSCRIBE=local selects
- * the on-device Whisper path. */
+/** Groq word-timed speech recognition. Moroccan Darija uses self-hosted
+ * Whisper. GROQ_API_KEY opts in for other languages, and
+ * CLIP_MAKER_TRANSCRIBE=local selects Whisper for all languages. */
 import { execFile } from "node:child_process";
 import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
 import path from "node:path";
@@ -9,9 +9,9 @@ import { detectTextLanguage } from "./highlights.mjs";
 
 const CHUNK_SECONDS = 300;
 const PARALLEL = 4;
-export function speechProvider() {
+export function speechProvider(language = "auto") {
   const selected = process.env.CLIP_MAKER_TRANSCRIBE?.trim().toLowerCase();
-  if (selected === "local") return "local";
+  if (language?.toLowerCase() === "ar-ma" || selected === "local") return "local";
   return selected === "groq" || process.env.GROQ_API_KEY?.trim() ? "groq" : "local";
 }
 
@@ -33,17 +33,15 @@ export function transcriptionKeywords(...sources) {
   return [...phrases].slice(0, 10);
 }
 
-/*
- * A few everyday Darija words in Arabic script. The API reads the prompt as
- * "earlier text", which steers it to write Darija as Darija instead of
- * turning it into Modern Standard Arabic or French.
- */
-const DARIJA_PROMPT = "واش كاين شي واحد؟ دابا غادي نوريك كيفاش كندير هادشي. شنو بغيتي؟ هادا ديالنا، راه مزيان بزاف.";
 const LANGUAGE_CODES = new Map(Object.entries({
   arabic: "ar", chinese: "zh", english: "en", french: "fr", german: "de",
   hindi: "hi", japanese: "ja", korean: "ko", portuguese: "pt", spanish: "es",
 }));
 const isDarijaText = text => detectTextLanguage(text).startsWith("Moroccan Darija");
+const languageCode = value => {
+  const code = typeof value === "string" ? value.trim().toLowerCase() : "";
+  return LANGUAGE_CODES.get(code) ?? (/^[a-z]{2,3}$/.test(code) ? code : undefined);
+};
 
 export class GroqTranscriptionError extends Error {
   constructor(status) {
@@ -123,9 +121,6 @@ export async function groqWords({ audioPath, language = "auto", ffmpeg, workDire
   if (!apiKey) throw new GroqTranscriptionError(401);
   if (!ffmpeg) throw new GroqTranscriptionError();
   const model = process.env.GROQ_TRANSCRIBE_MODEL?.trim() || "whisper-large-v3-turbo";
-  const darija = language === "ar-ma";
-  /* The API takes plain language codes: Darija is sent as Arabic, with the
-   * Darija prompt doing the rest. */
   const code = language && language !== "auto" ? language.split("-")[0].toLowerCase() : "";
   const directory = await mkdtemp(path.join(workDirectory, "stt-"));
   try {
@@ -137,18 +132,16 @@ export async function groqWords({ audioPath, language = "auto", ffmpeg, workDire
     ], { timeout: 600_000, maxBuffer: 4 * 1024 * 1024, signal, killSignal: "SIGKILL" });
     const pieces = (await readdir(directory)).filter((name) => name.endsWith(".flac")).sort();
     if (pieces.length === 0) throw new GroqTranscriptionError();
-    const promptFor = (moroccan) => [moroccan ? DARIJA_PROMPT : "", ...keywords].filter(Boolean).join(" ").slice(0, 220);
-    const prompt = promptFor(darija);
+    const prompt = keywords.join(" ").slice(0, 220);
     const options = { apiKey, language: code, prompt, signal, model };
     const first = await transcribePiece(path.join(directory, pieces[0]), options);
     if (first.text && !first.words.length) throw new GroqTranscriptionError();
+    if (!code && isDarijaText(first.text)) return { localLanguage: "ar-ma" };
+    /* Generic Arabic often comes back as formal Arabic even when the speaker
+     * uses Darija. Let the local dialect detector listen to the audio. */
+    if (!code && first.words.length && languageCode(first.language) === "ar") return { localLanguage: "auto" };
 
     const results = [first];
-    // The provider reports Arabic for Darija. A confident dialect match gives
-    // the remaining chunks the dialect prompt, without forcing Arabic audio
-    // language on a stream that switches between languages.
-    const autoDarija = language === "auto" && isDarijaText(first.text);
-    const nextOptions = autoDarija ? { ...options, prompt: promptFor(true) } : options;
     let done = 1;
     onProgress?.(done / pieces.length);
     const pending = pieces.slice(1).map((name, i) => ({ name, index: i + 1 }));
@@ -156,9 +149,9 @@ export async function groqWords({ audioPath, language = "auto", ffmpeg, workDire
       for (let job = pending.shift(); job; job = pending.shift()) {
         try {
           const file = path.join(directory, job.name);
-          results[job.index] = await transcribePiece(file, nextOptions).catch((error) => {
+          results[job.index] = await transcribePiece(file, options).catch((error) => {
             if (signal?.aborted || error.status < 500) throw error;
-            return transcribePiece(file, nextOptions);
+            return transcribePiece(file, options);
           });
           if (results[job.index].text && !results[job.index].words.length) throw new GroqTranscriptionError();
         } catch (error) {
@@ -183,12 +176,13 @@ export async function groqWords({ audioPath, language = "auto", ffmpeg, workDire
         words.push({ word: w.word, start: Math.round(start * 1000) / 1000, end: Math.round(end * 1000) / 1000 });
       }
     });
-    const detected = results.find(result => result.words.length && typeof result.language === "string")?.language?.toLowerCase();
-    const detectedLanguage = LANGUAGE_CODES.get(detected) ?? (/^[a-z]{2,3}$/.test(detected ?? "") ? detected : undefined);
+    const detected = results.find(result => result.words.length && typeof result.language === "string")?.language;
     const text = texts.join(" ").trim();
-    const resolvedLanguage = darija || autoDarija || (language === "auto" && detectedLanguage === "ar" && isDarijaText(text)) ? "ar-ma" : code || detectedLanguage;
+    /* Catch an intro in another language followed by a Darija stream. */
+    if (!code && pieces.length > 1 && isDarijaText(text)) return { localLanguage: "ar-ma" };
+    if (!code && languageCode(detected) === "ar") return { localLanguage: "auto" };
     console.log(`[HostedSTT] Groq transcribed ${pieces.length} piece(s) with ${model}.`);
-    return { text, words, model, language: resolvedLanguage };
+    return { text, words, model, language: code || languageCode(detected) };
   } finally {
     await rm(directory, { recursive: true, force: true }).catch(() => {});
   }

@@ -404,13 +404,13 @@ def is_corner_face(face):
     return 0 < w <= 0.24 and 0 < h <= 0.4 and min(cx, 1 - cx, cy, 1 - cy) <= 0.27
 
 
-def facecam_of(found, total):
+def facecam_of(found, total, require_edge=True):
     """The streamer's facecam: a small face that keeps the same place near an
     edge of the frame. Returns {"cx", "cy", "w", "h", "share"} or None."""
     groups = []
     for index, faces in enumerate(found):
         for face in faces:
-            if not is_corner_face(face):
+            if require_edge and not is_corner_face(face):
                 continue
             group = next((g for g in groups if abs(g["mx"] - face[0]) < FACECAM_TOLERANCE
                           and abs(g["my"] - face[1]) < FACECAM_TOLERANCE), None)
@@ -517,24 +517,43 @@ def facecam_companion(found, cam):
             and abs(f[1] - cam["cy"]) <= cam["h"]
             and 0.5 * cam["h"] <= f[4] <= 1.8 * cam["h"]
         ])
-    return facecam_of(candidates, len(candidates))
+    return facecam_of(candidates, len(candidates), require_edge=False)
 
 
-def facecam_presence(session, video, start, duration, width, height, cam):
-    """Per sampled frame, whether the streamer's face is in the facecam. The
-    region around the facecam is read at full resolution and enlarged: in a
-    480p stream the face is about 20 pixels wide, too small for the detector
-    on the whole frame in a third of the frames."""
-    rw, rh = min(1.0, 6 * cam["w"]), min(1.0, 5 * cam["h"])
+def inset_faces(session, video, start, duration, width, height, cam):
+    """Look closer around the camera to pick up small faces missed in the
+    whole frame. Return presence and position on the original video."""
+    rw, rh = min(1.0, 8 * cam["w"]), min(1.0, 5 * cam["h"])
     rx = min(max(0.0, cam["cx"] - rw / 2), 1 - rw)
     ry = min(max(0.0, cam["cy"] - rh / 2), 1 - rh)
-    even = lambda n: max(2, int(n // 2) * 2)
-    px, py, pw, ph = even(rx * width), even(ry * height), even(rw * width), even(rh * height)
-    seen = []
+    even = lambda n: int(n // 2) * 2
+    px, py = even(rx * width), even(ry * height)
+    pw = max(2, even(rw * width))
+    ph = max(2, even(rh * height))
+    seen, positions = [], []
     for frame in read_frames(video, start, duration, pw, ph, crop=(pw, ph, px, py)):
         faces = detect(session, frame)
-        seen.append(any(0.15 < f[0] < 0.85 and 0.1 < f[1] < 0.9 for f in faces))
-    return seen
+        mapped = [((px + cx * pw) / width, (py + cy * ph) / height, score * pw * ph / (width * height),
+                   w * pw / width, h * ph / height) for cx, cy, score, w, h in faces]
+        positions.append(mapped)
+        seen.append(any(at_facecam(face, cam) for face in mapped))
+    return seen, positions
+
+
+def picture_bounds(dark_rows, dark_columns, total):
+    """Remove stable letterbox or pillarbox strips from the source picture."""
+    def edges(votes):
+        bars = votes >= 0.9 * total
+        edges = np.flatnonzero(~bars)
+        if not len(edges):
+            return 0, 1
+        left, right = edges[0] / len(bars), (edges[-1] + 1) / len(bars)
+        return (float(left) if 0.02 <= left <= 0.25 else 0,
+                float(right) if 0.75 <= right <= 0.98 else 1)
+
+    left, right = edges(dark_columns)
+    top, bottom = edges(dark_rows)
+    return {"x": left, "y": top, "w": right - left, "h": bottom - top}
 
 
 def gaming_timeline(found, seen, cam, kept, duration):
@@ -651,9 +670,16 @@ def main():
     # How often each pixel has an edge: an overlay's border stays put.
     edges_x = edges_y = None
     edge_frames = 0
+    dark_rows = dark_columns = None
     for index, frame in enumerate(read_frames(video, start, duration, width, height, DETAIL)):
         luma = frame.mean(axis=2)
         faces = detect(session, frame[::DETAIL, ::DETAIL])
+        if not dual_mode:
+            dark = luma <= 22
+            black_rows = (dark.mean(axis=1) >= 0.985).astype(np.int32)
+            black_columns = (dark.mean(axis=0) >= 0.985).astype(np.int32)
+            dark_rows = black_rows if dark_rows is None else dark_rows + black_rows
+            dark_columns = black_columns if dark_columns is None else dark_columns + black_columns
         # Only frames that may show a facecam: a full-screen camera stretch
         # would otherwise thin out the overlay's border.
         if not dual_mode and any(is_corner_face(f) for f in faces):
@@ -679,17 +705,17 @@ def main():
     gaming = None
     cam = None if dual_mode else facecam_of(found, total)
     if cam:
-        seen = facecam_presence(session, video, start, duration, width, height, cam)
+        seen, close_faces = inset_faces(session, video, start, duration, width, height, cam)
         if sum(seen) >= FACECAM_CONFIRM_SHARE * total:
             cam["share"] = round(max(cam["share"], sum(seen) / total), 3)
             box = facecam_box(edges_x / edge_frames, edges_y / edge_frames, cam) if edge_frames >= 4 else None
             if box:
                 cam["box"] = box
-            else:
-                companion = facecam_companion(found, cam)
-                if companion:
-                    cam["companion"] = companion
-            gaming = {"facecam": cam, "runs": gaming_timeline(found, seen, cam, kept, duration)}
+            companion = facecam_companion(close_faces, cam) or facecam_companion(found, cam)
+            if companion:
+                cam["companion"] = companion
+            gaming = {"facecam": cam, "runs": gaming_timeline(found, seen, cam, kept, duration),
+                      "picture": picture_bounds(dark_rows, dark_columns, total)}
             found = [[f for f in faces if not at_facecam(f, cam)] for faces in found]
 
     # Who to follow in each camera shot. A change of speaker inside a shot is

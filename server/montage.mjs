@@ -69,8 +69,24 @@ export function facePanelCrop(person, srcW, srcH) {
   return faceCrop(person, srcW, srcH, 260, 2.2);
 }
 
+/** Largest crop of the given height that fits the panel and stays inside bounds. */
+function framePanel(bounds, ratio, cx, cy, height = Infinity) {
+  const h = Math.min(height, bounds.h, bounds.w / ratio);
+  const w = h * ratio;
+  return {
+    x: clamp(cx - w / 2, bounds.x, bounds.x + bounds.w - w),
+    y: clamp(cy - h / 2, bounds.y, bounds.y + bounds.h - h),
+    w, h,
+  };
+}
+
+function validRegion(region) {
+  return region && region.w > 0.008 && region.h > 0.008 && region.x >= 0 && region.y >= 0
+    && region.x + region.w <= 1.001 && region.y + region.h <= 1.001;
+}
+
 /** Stable faces near an edge are more likely to be a streamer's facecam. */
-export function gamingSplitPlan(people, srcW, srcH, { minShare = 0.45 } = {}) {
+export function gamingSplitPlan(people, srcW, srcH, { minShare = 0.45, picture } = {}) {
   if (!(srcW > 0 && srcH > 0)) return null;
   const edge = p => Math.min(p.cx, 1 - p.cx, p.cy, 1 - p.cy);
   const face = people.filter(p => p.share >= minShare && p.w > 0 && p.w <= 0.24 && p.h > 0 && p.h <= 0.4 && edge(p) <= 0.27)
@@ -78,57 +94,54 @@ export function gamingSplitPlan(people, srcW, srcH, { minShare = 0.45 } = {}) {
   if (!face) return null;
 
   const ratio = (PANEL_W / PANEL_H) * srcH / srcW;
-  /* Fit the whole camera inset inside the top half. A tight crop centred on
-   * one face can cut off the person sitting beside them. */
-  const box = face.box;
-  if (box && box.w > 0.008 && box.h > 0.008 && box.x >= 0 && box.y >= 0 && box.x + box.w <= 1.001 && box.y + box.h <= 1.001) {
-    const m = 0.004;
-    const top = { x: box.x + m, y: box.y + m, w: box.w - 2 * m, h: box.h - 2 * m };
-    const strips = [
-      { x: box.x + box.w, y: 0, w: 1 - box.x - box.w, h: 1 },
-      { x: 0, y: 0, w: box.x, h: 1 },
-      { x: 0, y: box.y + box.h, w: 1, h: 1 - box.y - box.h },
-      { x: 0, y: 0, w: 1, h: box.y },
-    ];
-    const area = r => r.w * r.h;
-    const best = strips.sort((a, b) => area(b) - area(a))[0];
-    return { top, bottom: area(best) >= 0.72 ? best : { x: 0, y: 0, w: 1, h: 1 } };
-  }
-  const h = Math.min(1, 1 / ratio, Math.max(3.4 * face.h, 3.2 * face.w / ratio, 0.12));
-  const w = ratio * h;
-  const top = { x: clamp(face.cx - w / 2, 0, 1 - w), y: clamp(face.cy + 0.25 * face.h - h / 2, 0, 1 - h), w, h };
-  const companion = face.companion;
-  if (companion) {
-    const right = clamp(Math.max(top.x + top.w, companion.cx + 1.1 * companion.w), 0, 1);
-    const bottom = clamp(Math.max(top.y + top.h, companion.cy + 1.5 * companion.h), 0, 1);
-    top.x = clamp(Math.min(top.x, companion.cx - 1.1 * companion.w), 0, 1);
-    top.y = clamp(Math.min(top.y, companion.cy - companion.h), 0, 1);
-    top.w = right - top.x;
-    top.h = bottom - top.y;
-  }
-  // Remove the smallest border strip that excludes the estimated camera
-  // inset. When that would hide too much of the game, keep the full feed.
-  const left = companion ? top.x : clamp(face.cx - 1.65 * face.w, 0, 1);
-  const right = companion ? top.x + top.w : clamp(face.cx + 1.65 * face.w, 0, 1);
-  const above = companion ? top.y : clamp(face.cy - 1.55 * face.h, 0, 1);
-  const below = companion ? top.y + top.h : clamp(face.cy + 2.15 * face.h, 0, 1);
-  const candidates = [
-    { x: right, y: 0, w: 1 - right, h: 1 },
-    { x: 0, y: 0, w: left, h: 1 },
-    { x: 0, y: below, w: 1, h: 1 - below },
-    { x: 0, y: 0, w: 1, h: above },
+  const source = validRegion(picture) ? picture : { x: 0, y: 0, w: 1, h: 1 };
+  const peopleInCamera = face.companion ? [face, face.companion] : [face];
+  // Zoom around both heads and leave a little space for shoulders.
+  const left = Math.min(...peopleInCamera.map(p => p.cx - 0.95 * p.w));
+  const right = Math.max(...peopleInCamera.map(p => p.cx + 0.95 * p.w));
+  const above = Math.min(...peopleInCamera.map(p => p.cy - 0.92 * p.h));
+  const below = Math.max(...peopleInCamera.map(p => p.cy + 1.48 * p.h));
+  const cx = (left + right) / 2, cy = (above + below) / 2;
+  const height = Math.max((right - left) / ratio, below - above, 0.08);
+  const box = validRegion(face.box) ? face.box : null;
+  const inset = box && {
+    x: Math.max(source.x, box.x), y: Math.max(source.y, box.y),
+    w: Math.min(source.x + source.w, box.x + box.w) - Math.max(source.x, box.x),
+    h: Math.min(source.y + source.h, box.y + box.h) - Math.max(source.y, box.y),
+  };
+  const tight = validRegion(inset) ? framePanel(inset, ratio, cx, cy, height) : null;
+  const keepsHeads = tight && peopleInCamera.every(p =>
+    tight.x <= p.cx - 0.62 * p.w && p.cx + 0.62 * p.w <= tight.x + tight.w
+    && tight.y <= p.cy - 0.68 * p.h && p.cy + 0.58 * p.h <= tight.y + tight.h);
+  const top = keepsHeads ? tight : framePanel(source, ratio, cx, cy, height);
+
+  // Fill the gameplay panel near centre. Shift away from the camera if the
+  // game can still be framed at nearly the same width and height.
+  const gameX = source.x + source.w / 2, gameY = source.y + source.h / 2;
+  const center = framePanel(source, ratio, gameX, gameY);
+  const camera = validRegion(inset) ? inset : top;
+  const strips = [
+    { ...source, x: camera.x + camera.w, w: source.x + source.w - camera.x - camera.w },
+    { ...source, w: camera.x - source.x },
+    { ...source, y: camera.y + camera.h, h: source.y + source.h - camera.y - camera.h },
+    { ...source, h: camera.y - source.y },
   ];
-  const area = r => r.w * r.h;
-  const best = candidates.sort((a, b) => area(b) - area(a))[0];
-  return { top, bottom: area(best) >= 0.72 ? best : { x: 0, y: 0, w: 1, h: 1 } };
+  const nearest = strips.filter(validRegion).map(strip => framePanel(strip, ratio, gameX, gameY))
+    .filter(region => region.h >= center.h * 0.94)
+    .sort((a, b) => a.h === b.h
+      ? Math.hypot(a.x + a.w / 2 - gameX, a.y + a.h / 2 - gameY) - Math.hypot(b.x + b.w / 2 - gameX, b.y + b.h / 2 - gameY)
+      : b.h - a.h)[0];
+  return { top, bottom: nearest ?? center };
 }
 
 export function gamingPanelFilter(region, srcW, srcH) {
   const even = n => Math.floor(n / 2) * 2;
-  const x = even(region.x * srcW), y = even(region.y * srcH);
+  // Round the origin inward so the crop does not include a row of the border.
+  const x = Math.min(even(srcW - 2), Math.ceil((region.x * srcW - 1e-6) / 2) * 2);
+  const y = Math.min(even(srcH - 2), Math.ceil((region.y * srcH - 1e-6) / 2) * 2);
   const w = Math.max(2, even(Math.min(region.w * srcW, srcW - x)));
   const h = Math.max(2, even(Math.min(region.h * srcH, srcH - y)));
-  return `crop=${w}:${h}:${x}:${y},scale=${PANEL_W}:${PANEL_H}:force_original_aspect_ratio=decrease:force_divisible_by=2:flags=lanczos,pad=${PANEL_W}:${PANEL_H}:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p`;
+  return `crop=${w}:${h}:${x}:${y},scale=${PANEL_W}:${PANEL_H}:force_original_aspect_ratio=increase:force_divisible_by=2:flags=lanczos,crop=${PANEL_W}:${PANEL_H},setsar=1,format=yuv420p`;
 }
 
 /**
