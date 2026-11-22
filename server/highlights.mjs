@@ -312,13 +312,15 @@ export function snapHighlights(highlights, words, { videoDuration, minSeconds = 
   out.sort((a, b) => b.engagementScore - a.engagementScore);
   const kept = [];
   for (const h of out) {
-    const clash = kept.some((k) => {
-      const overlap = Math.min(k.endTime, h.endTime) - Math.max(k.startTime, h.startTime);
-      return overlap > 0.4 * Math.min(k.endTime - k.startTime, h.endTime - h.startTime);
-    });
+    const clash = kept.some(k => highlightsOverlap(k, h));
     if (!clash) kept.push(h);
   }
   return kept.map((h, i) => ({ ...h, id: i + 1 }));
+}
+
+export function highlightsOverlap(a, b) {
+  const overlap = Math.min(a.endTime, b.endTime) - Math.max(a.startTime, b.startTime);
+  return overlap > 0.4 * Math.min(a.endTime - a.startTime, b.endTime - b.startTime);
 }
 
 /**
@@ -352,9 +354,13 @@ export function buildJudgePrompt({ candidates, lines, count, videoTitle = "", la
     const text = lines.filter((l) => l.end > h.startTime && l.start < h.endTime).map((l) => l.text).join(" ");
     return text.length > 900 ? `${text.slice(0, 600)} … ${text.slice(-280)}` : text;
   };
-  const list = candidates.map((h) => `#${h.id} [${fmt(h.startTime)}-${fmt(h.endTime)}s, ${Math.round(h.endTime - h.startTime)}s, ${h.kind || "other"}] ${h.title}\n${textOf(h)}`).join("\n\n");
+  const list = candidates.map(h => {
+    const evidence = h.evidence === "visual" ? `Verified from video: ${h.reason || h.title}` : textOf(h);
+    return `#${h.id} [${fmt(h.startTime)}-${fmt(h.endTime)}s, ${Math.round(h.endTime - h.startTime)}s, ${h.kind || "other"}] ${h.title}\n${evidence}`;
+  }).join("\n\n");
   const system = `You are the senior editor choosing which short clips get published from one video. Each candidate below was found in its own part of the video. Compare them all and keep the ${count} that a stranger scrolling TikTok or Reels is most likely to watch to the end and share.
 Judge on: a hook in the first seconds, a complete payoff (punchline with its reaction, answer, reveal), no need for outside context, and energy. Funny parts, banter, heated arguments, surprising confessions and strong stories beat calm explanations. Transcripts of dialects such as Moroccan Darija have recognition mistakes: judge the meaning, not the spelling. Do not keep two clips about the same thing.
+Give a verified visual reveal and reaction the same consideration as a spoken punchline. A clip can be fully understandable from movement and expressions alone. Keep varied moments when they are equally strong.
 Then write each kept clip's final title: 3 to 8 words, specific to that clip, a hook that makes people need the payoff without giving it away, in the language and dialect the instructions ask for, the way a big page for that audience would caption it. Never a generic label such as "funny moment" or "interesting discussion".
 Return ONLY JSON: {"picks":[{"id":<candidate number>,"title":"...","engagementScore":<60-99>,"reason":"one sentence on why it works"}]} with the best first.
 ${languageInstruction}`;

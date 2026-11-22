@@ -57,14 +57,14 @@ type SubStyle = {
   own?: OwnableCaptionField[];
 };
 type ClipSettings = { style: SubStyle; captionsOn: boolean; layout?: VideoLayout };
-const DEFAULT_CLIP_SUBTITLES: SubStyle = { ...DEFAULT_SUBTITLE_STYLE, preset: "karaoke", own: [] };
-function defaultClipSettings(captionsOn: boolean): ClipSettings {
-  return { style: DEFAULT_CLIP_SUBTITLES, captionsOn };
-}
+const DEFAULT_CLIP_SETTINGS: ClipSettings = {
+  style: { ...DEFAULT_SUBTITLE_STYLE, preset: "karaoke", own: [] },
+  captionsOn: false,
+};
 
 /** What highlight detection found for a video, and the title language it wrote in. */
 type Detected = { highlights: Highlight[]; reelTitle: string; language: string; visualWarning?: string; contentType?: string; requestedType?: string };
-type UploadSource = { title: string; subtitlesOn: boolean };
+type UploadSource = { title: string; transcribeSpeech: boolean };
 
 /** The video style a clip is exported in: the one chosen for the video, else the AI's pick for that clip. */
 function clipVideoStyle(clip: Highlight, layout: VideoLayout | null): VideoStyleId {
@@ -195,19 +195,13 @@ function StepInput({ apiKey, layout, uploadSource, onLayoutChange, onNext }: {
     videoId: number; title: string; url: string;
     /** The source's own title and channel, for titles that name its people. */
     sourceTitle: string; channel: string;
-    transcript: string; duration: number; subtitlesOn: boolean; analysisRange?: AnalysisRange;
+    transcript: string; duration: number; transcribeSpeech: boolean; analysisRange?: AnalysisRange;
     words: { word: string; start: number; end: number }[];
     heatmap: { start: number; end: number; value: number }[];
     chapters: { start: number; end: number; title: string }[];
   }) => void
 }) {
-  /*
-   * Whether this video should get subtitles at all.
-   *
-   * Off skips speech-to-text and exports without burned-in captions. It can be
-   * turned back on later from the clip's Subtitles panel.
-   */
-  const [subtitlesOn, setSubtitlesOn] = useState(uploadSource?.subtitlesOn ?? true);
+  const [transcribeSpeech, setTranscribeSpeech] = useState(uploadSource?.transcribeSpeech ?? true);
   // Real word timings from the source caption track, when it had them.
   const [timedWords, setTimedWords] = useState<{ word: string; start: number; end: number }[]>([]);
   /**
@@ -293,7 +287,7 @@ function StepInput({ apiKey, layout, uploadSource, onLayoutChange, onNext }: {
       const result = await transcribeSource({
         url: url.trim(),
         language,
-        allowSpeechToText: subtitlesOn && !pasted,
+        allowSpeechToText: transcribeSpeech && !pasted,
         quickImport: true,
         analysisRange: limitAnalysis ? requestedRange : undefined,
       }, setStage);
@@ -316,7 +310,7 @@ function StepInput({ apiKey, layout, uploadSource, onLayoutChange, onNext }: {
       setVideoMeta(found.meta);
       if (!title.trim()) setTitle(result.title);
       if (result.skipped && result.note) toast.info(result.note);
-      if (!result.skipped && subtitlesOn && !found.transcript.trim()) {
+      if (!result.skipped && transcribeSpeech && !found.transcript.trim()) {
         // Music, sport and visual comedy can have no intelligible speech.
         // Still save the source so the next step can inspect its frames.
         toast.info(result.note || "No speech found. Continuing with visual analysis.");
@@ -343,7 +337,7 @@ function StepInput({ apiKey, layout, uploadSource, onLayoutChange, onNext }: {
       duration: found.meta?.duration || undefined,
       transcriptWords: found.words.length > 0 ? found.words : undefined,
       captionLanguage: language === "auto" ? found.language : language,
-      transcriptionEnabled: subtitlesOn,
+      transcriptionEnabled: transcribeSpeech,
     }).catch(() => null);
     if (!videoResult) {
       // The mutation has already said why; Continue tries the save again.
@@ -360,7 +354,7 @@ function StepInput({ apiKey, layout, uploadSource, onLayoutChange, onNext }: {
       channel: found.meta?.uploader ?? "",
       transcript: found.transcript,
       duration: found.meta?.duration ?? 0,
-      subtitlesOn,
+      transcribeSpeech,
       // Carried forward so highlight detection can anchor clips to the words
       // actually spoken instead of estimating times from the text.
       words: found.words,
@@ -407,7 +401,7 @@ function StepInput({ apiKey, layout, uploadSource, onLayoutChange, onNext }: {
     setStageError("");
     const parameters = new URLSearchParams({
       title: title.trim(),
-      captions: subtitlesOn ? "on" : "off",
+      captions: transcribeSpeech ? "on" : "off",
       language,
     });
     try {
@@ -427,7 +421,7 @@ function StepInput({ apiKey, layout, uploadSource, onLayoutChange, onNext }: {
       onNext({
         videoId: result.id, title: title.trim(), url: "", duration: result.duration,
         sourceTitle: title.trim(), channel: "",
-        subtitlesOn, transcript: result.transcript, words: result.words, heatmap: [], chapters: [],
+        transcribeSpeech, transcript: result.transcript, words: result.words, heatmap: [], chapters: [],
       });
     } catch (error) {
       setStage("error");
@@ -464,25 +458,25 @@ function StepInput({ apiKey, layout, uploadSource, onLayoutChange, onNext }: {
         <VideoStylePicker value={layout} onChange={onLayoutChange} allowAuto />
       </div>
 
-      {/* Subtitles on/off — decided before anything is transcribed */}
+      {/* Speech can help choose highlights even when exports have captions off. */}
       <button
         type="button"
         role="switch"
-        aria-checked={subtitlesOn}
-        onClick={() => { setSubtitlesOn(v => !v); setStage("idle"); setTranscript(""); setTimedWords([]); }}
+        aria-checked={transcribeSpeech}
+        onClick={() => { setTranscribeSpeech(v => !v); setStage("idle"); setTranscript(""); setTimedWords([]); }}
         className="w-full glass rounded-2xl p-4 mb-5 flex items-center gap-3 text-left transition-colors hover:bg-secondary/30">
-        <Captions className="w-5 h-5 shrink-0" style={{ color: subtitlesOn ? "var(--coral)" : "var(--muted-foreground)" }} />
+        <Captions className="w-5 h-5 shrink-0" style={{ color: transcribeSpeech ? "var(--coral)" : "var(--muted-foreground)" }} />
         <div className="flex-1 min-w-0">
-          <p className="text-sm font-bold text-foreground">Subtitles for this video</p>
+          <p className="text-sm font-bold text-foreground">Transcribe speech for highlights</p>
           <p className="text-xs text-muted-foreground">
-            {subtitlesOn
-              ? "Transcribe the speech and burn captions into your clips."
-              : "No transcription and no captions — faster, and uses no AI credits."}
+            {transcribeSpeech
+              ? "Use spoken moments to help find the best clips."
+              : "Skip speech recognition for faster analysis."}
           </p>
         </div>
-        <div className={`relative w-11 h-6 rounded-full shrink-0 transition-colors ${subtitlesOn ? "" : "bg-secondary"}`}
-          style={subtitlesOn ? { background: "var(--mint)" } : {}}>
-          <div className={`absolute top-0.5 w-5 h-5 rounded-full bg-white transition-all ${subtitlesOn ? "left-[22px]" : "left-0.5"}`} />
+        <div className={`relative w-11 h-6 rounded-full shrink-0 transition-colors ${transcribeSpeech ? "" : "bg-secondary"}`}
+          style={transcribeSpeech ? { background: "var(--mint)" } : {}}>
+          <div className={`absolute top-0.5 w-5 h-5 rounded-full bg-white transition-all ${transcribeSpeech ? "left-[22px]" : "left-0.5"}`} />
         </div>
       </button>
 
@@ -617,7 +611,7 @@ function StepInput({ apiKey, layout, uploadSource, onLayoutChange, onNext }: {
                 </>
               )}
             </div>
-            {subtitlesOn && (
+            {transcribeSpeech && (
               <label className="flex items-center gap-3 text-sm font-medium">
                 Caption language
                 <select value={language} onChange={e => setLanguage(e.target.value)}
@@ -664,7 +658,7 @@ function StepInput({ apiKey, layout, uploadSource, onLayoutChange, onNext }: {
 
         {/* Transcript is extracted and stored silently — only show a
             compact status, not the full text, so the UI stays clean. */}
-        {subtitlesOn && (stage === "done" || transcript) && transcript.trim() && (
+        {transcribeSpeech && (stage === "done" || transcript) && transcript.trim() && (
           <div className="flex items-center gap-2 text-xs">
             <Captions className="w-4 h-4 shrink-0" style={{ color: "var(--coral)" }} />
             <span className="text-muted-foreground">
@@ -679,7 +673,7 @@ function StepInput({ apiKey, layout, uploadSource, onLayoutChange, onNext }: {
         )}
 
         {/* Manual transcript fallback — kept minimal */}
-        {mode === "url" && subtitlesOn && stage === "idle" && !transcript && (
+        {mode === "url" && transcribeSpeech && stage === "idle" && !transcript && (
           <div className="space-y-2">
             <label className="text-xs font-medium text-muted-foreground flex items-center gap-2">
               <Captions className="w-3.5 h-3.5" />
@@ -724,9 +718,8 @@ function StepInput({ apiKey, layout, uploadSource, onLayoutChange, onNext }: {
 /**
  * Fallback for step 2 when there is no transcript to analyse.
  *
- * Shown when subtitles were turned off at import, or when the video had no
- * captions and no key to transcribe with. Lets the user type the clip range
- * directly so the workflow still reaches the editor.
+ * Lets the user enter clip ranges directly when automatic analysis cannot
+ * suggest clips.
  */
 function ManualClipPicker({ videoTitle, videoDuration, onNext }: {
   videoTitle: string; videoDuration: number;
@@ -937,12 +930,7 @@ function StepHighlights({
    * on the progress animation rather than on an empty list. */
   const analysing = detect.isPending || (!found && !detect.isError);
 
-  /*
-   * AI highlight detection reads the transcript, so with no transcript there is
-   * nothing for it to work with. That happens when subtitles were turned off at
-   * import, and also when a video simply has no captions. Either way the user
-   * needs a way to pick a clip range by hand instead of being stuck here.
-   */
+  // A saved video can be analysed visually even without a transcript.
   if (manual || (!transcript.trim() && !videoId)) {
     return (
       <ManualClipPicker
@@ -1108,13 +1096,12 @@ function useClipPreviewImport(
 
 // ─── Step 3: Subtitles ────────────────────────────────────────────────────────
 function StepSubtitles({
-  clips, videoId, layout, defaultCaptionsOn, settings, onSettingsChange, onNext,
+  clips, videoId, layout, settings, onSettingsChange, onNext,
 }: {
   clips: Highlight[];
   videoId: number | null;
   /** Video style chosen in the first step; null uses the AI's pick per clip. */
   layout: VideoLayout | null;
-  defaultCaptionsOn: boolean;
   settings: Record<number, ClipSettings>;
   onSettingsChange: (id: number, update: (current: ClipSettings) => ClipSettings) => void;
   onNext: () => void;
@@ -1122,7 +1109,7 @@ function StepSubtitles({
   // Which selected clip the preview is showing.
   const [previewIdx, setPreviewIdx] = useState(0);
   const clip = clips[previewIdx] ?? clips[0];
-  const current = (clip && settings[clip.id]) || defaultClipSettings(defaultCaptionsOn);
+  const current = (clip && settings[clip.id]) || DEFAULT_CLIP_SETTINGS;
   const { style, captionsOn } = current;
   const activeLayout = current.layout ?? layout;
   const update = (apply: (value: ClipSettings) => ClipSettings) => {
@@ -1306,7 +1293,7 @@ function StepSubtitles({
   return (
     <div className="animate-slide-up">
       <div className="mb-6">
-        <h2 className="text-2xl font-black text-foreground mb-1" style={{ fontFamily: "Montserrat, sans-serif" }}>Style Your Subtitles</h2>
+        <h2 className="text-2xl font-black text-foreground mb-1" style={{ fontFamily: "Montserrat, sans-serif" }}>Clip settings</h2>
         <p className="text-sm text-muted-foreground">Caption and video settings apply to the selected clip.</p>
         {clips.length > 1 && (
           <div className="mt-3 flex flex-wrap gap-1.5" role="group" aria-label="Choose clip to edit">
@@ -1335,7 +1322,46 @@ function StepSubtitles({
               </div>
             </details>
           )}
-          <div className="glass rounded-2xl p-5 space-y-4">
+          {/* Captions are optional for each clip. */}
+          <div className="glass rounded-2xl p-5">
+            <div className="flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2">
+                <Captions className="w-4 h-4" style={{ color: captionsOn ? "var(--cobalt)" : "var(--muted-foreground)" }} />
+                <div>
+                  <p className="text-sm font-semibold text-foreground leading-tight">Burn in subtitles</p>
+                  <p className="text-[11px] text-muted-foreground">
+                    {captionsOn ? "Captions will appear on this clip" : "This clip will export without captions"}
+                  </p>
+                </div>
+              </div>
+              <button
+                role="switch"
+                aria-checked={captionsOn}
+                aria-label="Burn subtitles into this clip"
+                onClick={() => update(value => ({ ...value, captionsOn: !value.captionsOn }))}
+                className="w-11 h-6 rounded-full transition-colors relative shrink-0"
+                style={{ background: captionsOn ? "var(--cobalt)" : "var(--secondary)" }}
+              >
+                <span className="absolute top-0.5 w-5 h-5 rounded-full bg-white transition-all"
+                  style={{ left: captionsOn ? "1.375rem" : "0.125rem" }} />
+              </button>
+            </div>
+            {captionsOn && (
+              <label className="mt-3 block text-xs font-semibold">
+                Caption language
+                <select aria-label="Caption language" value={style.captionLanguage ?? "auto"} onChange={event =>
+                  changeStyle({ captionLanguage: event.target.value === "auto" ? undefined : event.target.value })}
+                  className="mt-1 block w-full rounded-lg border border-border bg-background px-3 py-2 text-sm">
+                  <option value="auto">Same as video</option>
+                  {CAPTION_LANGUAGES.map(option => (
+                    <option key={option.code} value={option.code}>{option.label}</option>
+                  ))}
+                </select>
+                {style.captionLanguage && <span className="mt-1 block font-normal text-muted-foreground">Translation is applied at export.</span>}
+              </label>
+            )}
+          </div>
+          <div hidden={!captionsOn} className="glass rounded-2xl p-5 space-y-4">
             <div className="flex items-center gap-2"><Type className="w-4 h-4" style={{ color: "var(--cobalt)" }} /><span className="text-sm font-semibold">Typography</span></div>
             {/* Each control shows what the preview shows for this clip, which
                 its video style may have picked, and a change made here wins. */}
@@ -1353,12 +1379,12 @@ function StepSubtitles({
                 aria-label="Caption font size" onChange={e => changeStyle({ fontSize: Number(e.target.value) }, "fontSize")} className="w-full accent-primary" />
             </div>
           </div>
-          <div className="glass rounded-2xl p-5 space-y-4">
+          <div hidden={!captionsOn} className="glass rounded-2xl p-5 space-y-4">
             <div className="flex items-center gap-2"><Palette className="w-4 h-4" style={{ color: "var(--coral)" }} /><span className="text-sm font-semibold">Colors</span></div>
             <div><label className="text-xs text-muted-foreground mb-2 block">Text Color</label><div className="flex gap-2">{TEXT_COLORS.map(c => <button key={c} aria-label={`Text colour ${c}`} onClick={() => changeStyle({ color: c }, "color")} className={`w-7 h-7 rounded-full border-2 transition-all ${shownStyle.color === c ? "scale-110 border-white" : "border-transparent hover:scale-105"}`} style={{ background: c }} />)}</div></div>
             <div><label className="text-xs text-muted-foreground mb-2 block">Highlight Color</label><div className="flex gap-2">{HL_COLORS.map(c => <button key={c} aria-label={`Highlight colour ${c}`} onClick={() => changeStyle({ highlightColor: c }, "highlightColor")} className={`w-7 h-7 rounded-full border-2 transition-all ${shownStyle.highlightColor === c ? "scale-110 border-white" : "border-transparent hover:scale-105"}`} style={{ background: c }} />)}</div></div>
           </div>
-          <div className="glass rounded-2xl p-5 space-y-4">
+          <div hidden={!captionsOn} className="glass rounded-2xl p-5 space-y-4">
             <div>
               <div className="flex items-center justify-between mb-2">
                 <label className="text-xs text-muted-foreground">Position</label>
@@ -1409,46 +1435,6 @@ function StepSubtitles({
               </p>
             </div>
             <div className="flex items-center justify-between"><label className="text-xs text-muted-foreground">Text Outline</label><button role="switch" aria-checked={shownStyle.outline} aria-label="Text outline" onClick={() => changeStyle({ outline: !shownStyle.outline }, "outline")} className="w-10 h-5 rounded-full transition-all relative" style={{ background: shownStyle.outline ? "var(--cobalt)" : "var(--secondary)" }}><div className={`absolute top-0.5 w-4 h-4 rounded-full bg-white transition-all ${shownStyle.outline ? "left-5" : "left-0.5"}`} /></button></div>
-          </div>
-
-          {/* Master switch: export with captions burned in, or clean. */}
-          <div className="glass rounded-2xl p-5">
-            <div className="flex items-center justify-between gap-3">
-              <div className="flex items-center gap-2">
-                <Captions className="w-4 h-4" style={{ color: captionsOn ? "var(--cobalt)" : "var(--muted-foreground)" }} />
-                <div>
-                  <p className="text-sm font-semibold text-foreground leading-tight">Burn in subtitles</p>
-                  <p className="text-[11px] text-muted-foreground">
-                    {captionsOn ? "Captions will appear on this clip" : "This clip will export without captions"}
-                  </p>
-                </div>
-              </div>
-              <button
-                role="switch"
-                aria-checked={captionsOn}
-                aria-label="Burn subtitles into this clip"
-                onClick={() => update(value => ({ ...value, captionsOn: !value.captionsOn }))}
-                className="w-11 h-6 rounded-full transition-colors relative shrink-0"
-                style={{ background: captionsOn ? "var(--cobalt)" : "var(--secondary)" }}
-              >
-                <span className="absolute top-0.5 w-5 h-5 rounded-full bg-white transition-all"
-                  style={{ left: captionsOn ? "1.375rem" : "0.125rem" }} />
-              </button>
-            </div>
-            {captionsOn && (
-              <label className="mt-3 block text-xs font-semibold">
-                Caption language
-                <select aria-label="Caption language" value={style.captionLanguage ?? "auto"} onChange={event =>
-                  changeStyle({ captionLanguage: event.target.value === "auto" ? undefined : event.target.value })}
-                  className="mt-1 block w-full rounded-lg border border-border bg-background px-3 py-2 text-sm">
-                  <option value="auto">Same as video</option>
-                  {CAPTION_LANGUAGES.map(option => (
-                    <option key={option.code} value={option.code}>{option.label}</option>
-                  ))}
-                </select>
-                {style.captionLanguage && <span className="mt-1 block font-normal text-muted-foreground">Translation is applied at export.</span>}
-              </label>
-            )}
           </div>
         </div>
         <div className="glass rounded-2xl overflow-hidden self-start">
@@ -1603,7 +1589,7 @@ function plainError(err: unknown, fallback: string) {
  * follows the speaker and transcribes as part of the render, so there is
  * nothing to prepare by hand in between.
  */
-function StepExport({ clips, settings, layout, videoId, videoTitle, sourceTitle, reelTitle, videoUrl, defaultCaptionsOn, renderLog, apiKey, model, titleLanguage }: {
+function StepExport({ clips, settings, layout, videoId, videoTitle, sourceTitle, reelTitle, videoUrl, renderLog, apiKey, model, titleLanguage }: {
   clips: Highlight[]; settings: Record<number, ClipSettings>; videoTitle: string; reelTitle: string;
   /** The source's own title, for AI hooks that name its people. */
   sourceTitle: string;
@@ -1611,8 +1597,6 @@ function StepExport({ clips, settings, layout, videoId, videoTitle, sourceTitle,
   layout: VideoLayout | null;
   videoId: number | null;
   videoUrl: string;
-  /** Burn captions into the exports. */
-  defaultCaptionsOn: boolean;
   /**
    * What each clip was last rendered with, kept by the page so it survives
    * leaving this step. A clip is rendered again only when that has changed.
@@ -1646,7 +1630,7 @@ function StepExport({ clips, settings, layout, videoId, videoTitle, sourceTitle,
   const [failed, setFailed] = useState<Record<number, string>>({});
 
   /** Everything that changes how a clip looks, to tell when a re-render is due. */
-  const settingsFor = (clip: Highlight) => settings[clip.id] ?? defaultClipSettings(defaultCaptionsOn);
+  const settingsFor = (clip: Highlight) => settings[clip.id] ?? DEFAULT_CLIP_SETTINGS;
   const renderSignature = (clip: Highlight) => {
     const { captionsOn, style, layout: override } = settingsFor(clip);
     return JSON.stringify([captionsOn, captionsOn ? style : null, clipVideoLayout(clip, override ?? layout)]);
@@ -1720,6 +1704,7 @@ function StepExport({ clips, settings, layout, videoId, videoTitle, sourceTitle,
               startTime: h.startTime,
               endTime: h.endTime,
               engagementScore: h.engagementScore,
+              captionsEnabled: captionsOn,
               ...(wanted ? { style: wanted.style, ...(wanted.auto ? { autoStyle: true as const } : {}) } : {}),
             })));
           }
@@ -1965,8 +1950,7 @@ export default function CreatePage() {
   const [clipSettings, setClipSettings] = useState<Record<number, ClipSettings>>({});
   /** What each clip was last rendered with; see StepExport. */
   const renderLog = useRef<Record<number, string>>({});
-  // Whether captions get burned into the exported clips.
-  const [captionsOn, setCaptionsOn] = useState(true);
+  const [transcribeSpeech, setTranscribeSpeech] = useState(true);
   /* Video style for the whole video, chosen up front. Null: AI picks per clip. */
   const [videoLayout, setVideoLayout] = useState<VideoLayout | null>(null);
   return (
@@ -1982,8 +1966,7 @@ export default function CreatePage() {
             setSourceTitle(v.sourceTitle); setChannel(v.channel);
             setTranscriptWords(v.words);
             setHeatmap(v.heatmap); setChapters(v.chapters);
-            // Subtitles off at import means nothing to burn in at export either.
-            setCaptionsOn(v.subtitlesOn);
+            setTranscribeSpeech(v.transcribeSpeech);
             // A new video: its highlights are looked for afresh.
             setDetected(null); setSelectedClips([]); setClipSettings({});
             setStep(2);
@@ -1999,7 +1982,7 @@ export default function CreatePage() {
             detected={detected} onDetected={result => { setDetected(result); setClipSettings({}); }}
             pickedIds={selectedClips.map(c => c.id)}
             onUploadSource={videoUrl ? () => {
-              setUploadSource({ title: videoTitle, subtitlesOn: captionsOn });
+              setUploadSource({ title: videoTitle, transcribeSpeech });
               setStep(1);
             } : undefined}
             onNext={(clips, rt) => {
@@ -2013,16 +1996,16 @@ export default function CreatePage() {
         )}
         {step === 3 && (
           <StepSubtitles clips={selectedClips} videoId={videoId} layout={videoLayout}
-            defaultCaptionsOn={captionsOn} settings={clipSettings}
+            settings={clipSettings}
             onSettingsChange={(id, update) => setClipSettings(previous => ({
-              ...previous, [id]: update(previous[id] ?? defaultClipSettings(captionsOn)),
+              ...previous, [id]: update(previous[id] ?? DEFAULT_CLIP_SETTINGS),
             }))}
             onNext={() => setStep(4)} />
         )}
         {step === 4 && (
           <StepExport clips={selectedClips} settings={clipSettings} layout={videoLayout} videoId={videoId}
             videoTitle={videoTitle} sourceTitle={sourceTitle} reelTitle={reelTitle} videoUrl={videoUrl}
-            defaultCaptionsOn={captionsOn} renderLog={renderLog}
+            renderLog={renderLog}
             apiKey={apiKey} model={model} titleLanguage={titleLanguage} />
         )}
       </div>

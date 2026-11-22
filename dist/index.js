@@ -13,14 +13,14 @@ import { registerSocialPublishing } from "../server/social-publishing.mjs";
 import { facePanelCrop, gamingPanelFilter, gamingSplitPlan, montageCaptionStyle, montageFilters, planSplit, splitKind } from "../server/montage.mjs";
 import { AI_VIDEO_STYLES, OWNABLE_CAPTION_FIELDS, VIDEO_STYLES, VIDEO_STYLE_IDS, allowsAutoGaming } from "../shared/video-styles.mjs";
 import { cutSeconds, detectCuts, keepExpression, normaliseCuts, shiftTimed } from "../server/cuts.mjs";
-import { buildClipStylePrompt, buildHighlightPrompts, buildJudgePrompt, clipCountFor, countOnPeaks, detectTextLanguage, filterSpeechHighlights, formatTimedTranscript, replayPeaks, snapHighlights, transcriptLines, transcriptWindows } from "../server/highlights.mjs";
+import { buildClipStylePrompt, buildHighlightPrompts, buildJudgePrompt, clipCountFor, countOnPeaks, detectTextLanguage, filterSpeechHighlights, formatTimedTranscript, highlightsOverlap, replayPeaks, snapHighlights, transcriptLines, transcriptWindows } from "../server/highlights.mjs";
 import { buildAssFile, cleanWord, DEFAULT_CAPTION_STYLE, CAPTION_PRESET_IDS } from "../shared/captions.mjs";
 import { MAX_ANALYSIS_RANGE_SECONDS, MAX_FULL_VIDEO_SECONDS, parseAnalysisTime, wordsWithinRange } from "../shared/analysis-range.mjs";
 import { registerReelRoutes } from "../server/reels.mjs";
 import { registerNativeYouTube } from "../server/native-youtube.mjs";
 import { readSupabaseAuthConfig, registerSupabaseAuth } from "../server/supabase-auth.mjs";
 import { GroqTranscriptionError, groqWords, speechProvider, transcriptionKeywords } from "../server/hosted-stt.mjs";
-import { readMediaEvidence, hostedAnalysisSlice, frameContent, MEDIA_EDITOR_RULES, verifyVisualHighlights, withinBudget } from "../server/media-evidence.mjs";
+import { readMediaEvidence, hostedAnalysisSlice, frameContent, frameReaction, reactionContent, MEDIA_EDITOR_RULES, verifyVisualHighlights, withinBudget } from "../server/media-evidence.mjs";
 import { downloadWithYouTubeWorker, registerYouTubeWorker, workerLink, workerTakesLinks, youtubeWorkerAlive } from "../server/youtube-worker.mjs";
 import { fetchToFile, removeStored, signedLink, storageEnabled, storedInfo, storeFile, streamStoredMedia } from "../server/object-storage.mjs";
 import { pipeline as nodePipeline } from "node:stream/promises";
@@ -2193,6 +2193,16 @@ const highlightTime = z2.preprocess(value => {
   const seconds = match ? parseAnalysisTime(match[1]) : null;
   return seconds == null ? value : seconds + Number(match[2] ?? 0);
 }, z2.union([z2.number(), z2.string().trim().min(1)]).pipe(z2.coerce.number().finite()));
+function highlightEvidence(value) {
+  const key = Array.isArray(value) && value.every(part => typeof part === "string") ? value.join(" ").trim().toLowerCase()
+    : typeof value === "string" ? value.trim().toLowerCase() : value;
+  if (typeof key !== "string") return key;
+  const signals = key.split(/[\s_+&/,|-]+/).filter(signal => signal && signal !== "and");
+  if (key === "both" || key === "mixed" || signals.some(s => ["visual", "frames", "video"].includes(s))
+    && signals.every(s => ["speech", "dialogue", "transcript", "audio", "visual", "frames", "video"].includes(s))) return "visual";
+  if (["dialogue", "transcript", "audio"].includes(key)) return "speech";
+  return key;
+}
 var HighlightSchema = z2.object({
   id: z2.coerce.number().optional().catch(void 0),
   title: z2.string(),
@@ -2204,8 +2214,8 @@ var HighlightSchema = z2.object({
   hook: z2.string().optional().catch(void 0),
   payoff: z2.string().optional().catch(void 0),
   reason: z2.string().catch(""),
-  evidence: z2.preprocess(value => typeof value === "string" ? value.trim().toLowerCase() : value,
-    z2.enum(["speech", "visual"]).default("speech"))
+  evidence: z2.preprocess(highlightEvidence, z2.enum(["speech", "visual"]).default("speech")),
+  visualBeat: z2.object({ eventTime: highlightTime, reactionTime: highlightTime }).optional().catch(void 0)
 });
 function parseHighlightAnswer(response, pass) {
   try {
@@ -2510,40 +2520,39 @@ Rules: return exactly 3 highlights sorted from strongest to weakest. Every endTi
       console.log(`[AI] Highlights analysed by ${modelUsed}${parts.length ? ` (and ${parts.length} parts)` : ""}.`);
       let parsed = response ? parseHighlightAnswer(response, "Whole-video analysis") : { highlights: [] };
       const retryVisual = media && !parsed.highlights.length && (response || transcript.trim().length < 10) && deadline - Date.now() > 65_000;
-      if (retryVisual) {
+      const windows = media?.reactionWindows ?? [];
+      const focusVisual = windows.length > 0 && deadline - Date.now() > 65_000
+        && !parsed.highlights.some(h => h.evidence === "visual" && h.visualBeat && frameReaction(h, media.duration));
+      let focused = [];
+      if (retryVisual || focusVisual) {
         try {
           const { response: retry } = await aiAnswer({
             model: aiModel(),
             messages: [
               { role: "system", content: `${MEDIA_EDITOR_RULES}\n${languageRule}` },
               { role: "user", content: [
-                { type: "text", text: `Find up to ${Math.min(targetCount, 4)} complete visible actions in these frames. Duration: ${media.duration}s. This pass uses frames only. Return {"highlights":[{"title":"...","reason":"...","startTime":0,"endTime":10,"engagementScore":80,"evidence":"visual"}]}. The numbers in the example show the format only. For each actual candidate use numeric seconds from the frame labels and include a frame within its interval. Return an empty list if the frames show no complete action.` },
-                ...frameContent(media.frames),
+                { type: "text", text: `Find up to ${Math.min(targetCount, 4)} complete visible actions in these frames. Duration: ${media.duration}s. This pass uses frames only. Prioritize an entrance, reveal or visual gag followed by a visible streamer reaction. Check small facecams, especially in the corners. For each reaction set kind "reaction" and include visualBeat with eventTime and reactionTime from distinct frames. Use these two beats to set startTime before the reveal and endTime after the response. Describe what happened in reason. Return JSON {"highlights":[{"title":"...","reason":"...","startTime":0,"endTime":10,"engagementScore":80,"evidence":"visual"}]}. The numbers are only examples. Return an empty list if the frames do not establish a moment.` },
+                ...(windows.length ? reactionContent(windows) : frameContent(media.frames)),
               ] },
             ],
             deadline: Math.min(deadline - 45_000, Date.now() + 25_000),
             max_tokens: 4096,
           });
-          parsed = parseHighlightAnswer(retry, "Visual recovery pass");
+          const recovered = parseHighlightAnswer(retry, "Visual recovery pass");
+          if (retryVisual) parsed = recovered;
+          else focused = recovered.highlights.filter(h => h.evidence === "visual" && h.visualBeat);
         } catch (error) {
           console.warn(`[AI] Visual recovery failed (status=${error?.status ?? error?.name ?? "unknown"}).`);
         }
       }
-      const fromParts = (await partsJob).flat();
-      const highlights = [...parsed.highlights, ...fromParts];
       /* Land every clip on real speech boundaries and drop overlapping picks. */
       const duration = media?.duration || analysisDuration;
       const inBounds = h => Number.isFinite(h.startTime) && Number.isFinite(h.endTime)
         && h.startTime >= 0 && h.endTime > h.startTime && (!duration || h.endTime <= duration + 0.1)
         && h.endTime - h.startTime <= 95;
-      const bounded = highlights.filter(inBounds);
-      const spoken = transcript.trim().length >= 10 ? filterSpeechHighlights(bounded.filter(h => h.evidence === "speech"), timedWords) : [];
-      const visual = media ? bounded.filter(h => h.evidence === "visual"
-        && media.frames.some(f => f.time >= h.startTime && f.time <= h.endTime)) : [];
-      const snapped = filterSpeechHighlights(snapHighlights(spoken, timedWords, {
-        videoDuration: duration,
-        ...(rankingMode ? { minSeconds: 5, maxSeconds: 15, reach: 2, growTo: 0 } : {})
-      }), timedWords);
+      const visual = media ? [...focused, ...parsed.highlights].filter(h => h.evidence === "visual" && inBounds(h))
+        .map(h => frameReaction(h, duration))
+        .filter(h => h && media.frames.some(f => f.time >= h.startTime && f.time <= h.endTime)) : [];
       let verified = [];
       if (media && visual.length) {
         try {
@@ -2556,10 +2565,19 @@ Rules: return exactly 3 highlights sorted from strongest to weakest. Every endTi
       if (!visualWarning && !verified.length && (retryVisual || visual.length)) {
         visualWarning = "No visual highlights could be confirmed. These suggestions use speech.";
       }
+      const fromParts = (await partsJob).flat();
+      const highlights = [...parsed.highlights, ...focused, ...fromParts];
+      const spoken = transcript.trim().length >= 10 ? filterSpeechHighlights(highlights.filter(h => h.evidence === "speech" && inBounds(h)), timedWords) : [];
+      const snapped = filterSpeechHighlights(snapHighlights(spoken, timedWords, {
+        videoDuration: duration,
+        ...(rankingMode ? { minSeconds: 5, maxSeconds: 15, reach: 2, growTo: 0 } : {}),
+      }), timedWords);
       // Deduplicate the combined list without moving visual events to speech.
-      const pool = snapHighlights([...snapped, ...verified], [], {
+      const reactions = verified.filter(h => h.visualBeat && h.engagementScore >= 75);
+      const pool = snapHighlights([...snapped.filter(h => !reactions.some(reaction => highlightsOverlap(h, reaction))), ...verified], [], {
         videoDuration: duration, growTo: 0, maxSeconds: rankingMode ? 15 : 95
       });
+      const bestReaction = pool.find(h => h.evidence === "visual" && h.visualBeat && h.engagementScore >= 75);
       let ordered = pool.slice(0, targetCount);
       /* Candidates found part by part were each the best of their own part.
        * One more look compares them side by side, keeps the best of the whole
@@ -2568,6 +2586,7 @@ Rules: return exactly 3 highlights sorted from strongest to weakest. Every endTi
       if (fromParts.length && pool.length > targetCount && deadline - Date.now() > 40000) {
         try {
           const candidates = pool.slice(0, 18);
+          if (bestReaction && !candidates.includes(bestReaction)) candidates[17] = bestReaction;
           const judge = buildJudgePrompt({ candidates, lines, count: targetCount,
             videoTitle: input.sourceTitle || video?.title || "", languageInstruction: languageRule });
           const { response: verdict } = await aiAnswer({
@@ -2584,9 +2603,9 @@ Rules: return exactly 3 highlights sorted from strongest to weakest. Every endTi
             const title = typeof pick.title === "string" ? pick.title.trim().slice(0, 120) : "";
             const score = Number(pick.engagementScore);
             picks.push({ ...h,
-              title: title || h.title,
+              title: h.evidence === "visual" ? h.title : title || h.title,
               engagementScore: Number.isFinite(score) ? Math.max(1, Math.min(99, score)) : h.engagementScore,
-              reason: typeof pick.reason === "string" && pick.reason.trim() ? pick.reason.trim() : h.reason });
+              reason: h.evidence === "speech" && typeof pick.reason === "string" && pick.reason.trim() ? pick.reason.trim() : h.reason });
           }
           if (picks.length) {
             ordered = [...picks, ...pool.filter(h => !picks.some(p => p.id === h.id))]
@@ -2596,6 +2615,9 @@ Rules: return exactly 3 highlights sorted from strongest to weakest. Every endTi
         } catch (error) {
           console.warn(`[AI] Final comparison failed, keeping the scores: ${String(error?.message ?? error).slice(0, 160)}`);
         }
+      }
+      if (bestReaction && targetCount > 1 && !ordered.some(h => h.evidence === "visual" && h.visualBeat)) {
+        ordered = [...ordered.slice(0, targetCount - 1), bestReaction].map((h, i) => ({ ...h, id: i + 1 }));
       }
       /* Models sometimes return far fewer clips than asked for. Ask once more
        * for the missing ones, away from the clips already chosen. */
@@ -2620,11 +2642,9 @@ Rules: return exactly 3 highlights sorted from strongest to weakest. Every endTi
             videoDuration: duration,
             ...(rankingMode ? { minSeconds: 5, maxSeconds: 15, reach: 2, growTo: 0 } : {}),
           }), timedWords);
-          const clashes = (a, b) => Math.min(a.endTime, b.endTime) - Math.max(a.startTime, b.startTime)
-            > 0.4 * Math.min(a.endTime - a.startTime, b.endTime - b.startTime);
           for (const h of fitted.sort((a, b) => b.engagementScore - a.engagementScore)) {
             if (ordered.length >= targetCount) break;
-            if (ordered.some(k => clashes(k, h))) continue;
+            if (ordered.some(k => highlightsOverlap(k, h))) continue;
             ordered.push(h);
             added++;
           }
@@ -2633,7 +2653,7 @@ Rules: return exactly 3 highlights sorted from strongest to weakest. Every endTi
           console.warn(`[AI] Extra highlight pass failed: ${String(error?.message ?? error).slice(0, 160)}`);
         }
       }
-      console.log(`[AI] Highlight candidates=${highlights.length} (parts=${parts.length}, fromParts=${fromParts.length}), supported=${spoken.length + visual.length}, frames=${media?.frames.length ?? 0}, visualCandidates=${visual.length}, verifiedVisual=${verified.length}, judged=${judged}, extra=${added}, selected=${ordered.length}, target=${targetCount}`);
+      console.log(`[AI] Highlight candidates=${highlights.length} (parts=${parts.length}, fromParts=${fromParts.length}), supported=${spoken.length + visual.length}, frames=${media?.frames.length ?? 0}, visualCandidates=${visual.length}, verifiedVisual=${verified.length}, verifiedReactions=${verified.filter(h => h.visualBeat).length}, selectedReactions=${ordered.filter(h => h.evidence === "visual" && h.visualBeat).length}, judged=${judged}, extra=${added}, selected=${ordered.length}, target=${targetCount}`);
       if (ordered.length === 0) {
         throw new TRPCError3({
           code: "PRECONDITION_FAILED",
@@ -2650,6 +2670,10 @@ Rules: return exactly 3 highlights sorted from strongest to weakest. Every endTi
           ...clip,
           startTime: Number((clip.startTime + sourceOffset).toFixed(3)),
           endTime: Number(Math.min(range.end, clip.endTime + sourceOffset).toFixed(3)),
+          ...(clip.visualBeat ? { visualBeat: {
+            eventTime: Number((clip.visualBeat.eventTime + sourceOffset).toFixed(3)),
+            reactionTime: Number((clip.visualBeat.reactionTime + sourceOffset).toFixed(3)),
+          } } : {}),
         })) : ordered,
         analysisMode: media ? "visual-and-speech" : "speech",
         visualWarning: visualWarning || undefined,
@@ -5100,6 +5124,7 @@ var appRouter = router({
       startTime: z4.number(),
       endTime: z4.number(),
       engagementScore: z4.number().optional(),
+      captionsEnabled: z4.boolean().default(false),
       style: z4.enum(VIDEO_STYLE_IDS).optional(),
       autoStyle: z4.literal(true).optional()
     })).mutation(async ({ input, ctx }) => {

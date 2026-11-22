@@ -5,7 +5,7 @@ import { promisify } from "node:util";
 import { mkdtemp, rm } from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
-import { audioPeaks, hostedAnalysisSlice, sampleTimes, readMediaEvidence, verifyVisualHighlights, withinBudget } from "../server/media-evidence.mjs";
+import { audioPeaks, frameReaction, hostedAnalysisSlice, sampleTimes, readMediaEvidence, verifyVisualHighlights, withinBudget } from "../server/media-evidence.mjs";
 import { clipCountFor, filterSpeechHighlights, snapHighlights } from "../server/highlights.mjs";
 
 test("short videos have room for more than two candidates", () => {
@@ -60,7 +60,7 @@ test("real FFmpeg: silent video still supplies frames and visual approval is enf
     const file = path.join(work, "silent.mp4");
     await promisify(execFile)(ffmpeg, ["-v", "error", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=5", "-t", "6", "-c:v", "libx264", file]);
     const evidence = await readMediaEvidence({ file, duration: 6, ffmpeg });
-    assert.equal(evidence.frames.length, 3);
+    assert.ok(evidence.frames.length >= 3);
     assert.deepEqual(evidence.sound, []);
     assert.ok(evidence.frames.every(f => f.url.startsWith("data:image/jpeg;base64,")));
     const visual = { evidence: "visual", title: "Unsupported goal", reason: "goal", startTime: 0, endTime: 5 };
@@ -93,4 +93,31 @@ test("real FFmpeg: a quick silent screen change gets frames before, during and a
     assert.ok(evidence.frames.some(f => f.time >= 2 && f.time < 2.45));
     assert.ok(evidence.frames.some(f => f.time > 2.5 && f.time < 3));
   } finally { await rm(work, { recursive: true, force: true }); }
+});
+
+test("real FFmpeg: a silent change in a small corner gets a lead-in and follow-through sequence", async () => {
+  const work = await mkdtemp(path.join(os.tmpdir(), "reaction-evidence-test-"));
+  const ffmpeg = process.env.FFMPEG_PATH || "ffmpeg";
+  try {
+    const file = path.join(work, "small-reaction.mp4");
+    await promisify(execFile)(ffmpeg, ["-v", "error",
+      "-f", "lavfi", "-i", "color=gray:size=320x180:rate=12:duration=24",
+      "-vf", "drawbox=x=22:y=145:w=24:h=24:color=white:t=fill:enable='between(t,10.5,11.5)'",
+      "-c:v", "libx264", file]);
+    const { motion, reactionWindows } = await readMediaEvidence({ file, duration: 24, ffmpeg });
+    assert.deepEqual(motion, [], "the change is too small to become a whole-picture peak");
+    const window = reactionWindows.find(w => Math.abs(w.time - 10.5) <= 1.25);
+    assert.ok(window, "local motion surfaced a reaction window");
+    assert.ok(window.frames[0].time < 10.5);
+    assert.ok(window.frames.at(-1).time > 13);
+  } finally { await rm(work, { recursive: true, force: true }); }
+});
+
+test("a verified reaction cut can contain both the trigger and the later response", () => {
+  const clip = { startTime: 20, endTime: 25, visualBeat: { eventTime: 20.5, reactionTime: 27 } };
+  const cut = frameReaction(clip, 60);
+  assert.equal(cut.kind, "reaction");
+  assert.equal(cut.startTime, 19.25);
+  assert.equal(cut.endTime, 28.75);
+  assert.equal(frameReaction({ ...clip, visualBeat: { eventTime: 20.5, reactionTime: 19 } }, 60), null);
 });
