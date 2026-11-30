@@ -141,7 +141,8 @@ async function processJob({ id, videoId, url: jobLink, kind, range, analysisOnly
     const format = audio ? "ba[ext=m4a]/ba/b" : `bv[height<=${height}][ext=mp4][vcodec^=avc1]+ba[ext=m4a]/b[height<=${analysisOnly ? 360 : 720}][ext=mp4]/b`;
     const ytArgs = [
       "--ignore-config", "--no-playlist", "--no-progress", "--socket-timeout", "15", "--retries", "1",
-      "--js-runtimes", `node:${process.execPath}`, "--max-filesize", "350M", "--check-formats", "-f", format,
+      /* Sound alone is small: 800 MB is over ten hours of it. */
+      "--js-runtimes", `node:${process.execPath}`, "--max-filesize", audio ? "800M" : "350M", "--check-formats", "-f", format,
       ...(process.env.CLIP_MAKER_FFMPEG ? ["--ffmpeg-location", ffmpeg] : []),
       "--print", "after_move:%(.{title,duration,uploader,language,filepath})j",
     ];
@@ -162,7 +163,9 @@ async function processJob({ id, videoId, url: jobLink, kind, range, analysisOnly
     let downloadedSection = false;
     let stdout;
     try {
-      ({ stdout } = await download("download", whole ? ["--merge-output-format", "mp4"] : sectionArgs, whole ? 300_000 : 180_000));
+      /* A whole video's sound can be hours long: three minutes were enough
+       * for an hour of it, not for four on an ordinary connection. */
+      ({ stdout } = await download("download", whole ? ["--merge-output-format", "mp4"] : sectionArgs, audio ? 900_000 : whole ? 300_000 : 180_000));
       downloadedSection = Boolean(section) && !whole;
     } catch (error) {
       if (whole) {

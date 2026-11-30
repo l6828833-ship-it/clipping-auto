@@ -36,9 +36,10 @@ export function useSourceTranscription() {
     setProgress(0);
     const { id } = await start.mutateAsync(input);
     onJob?.(id);
-    // The server owns job timeouts. Leave polling active through its two-hour
-    // limit so longer sources can return progress or the actual failure.
-    const deadline = Date.now() + 125 * 60_000;
+    // The server owns job timeouts, and they grow with the video's length
+    // (twice its length, two hours at least). Polling outlasts any of them,
+    // so a long source can return its progress or its actual failure.
+    const deadline = Date.now() + 24 * 3_600_000;
     let retries = 0;
     while (Date.now() < deadline) {
       let status;
@@ -50,11 +51,17 @@ export function useSourceTranscription() {
         const httpStatus = failure?.data?.httpStatus ?? failure?.cause?.status;
         /* A poll can land on a different instance, catch a brief restart, or
          * find the server too busy to answer (429). Keep asking about this
-         * job for about two minutes, so a busy moment does not end it. */
+         * job for about two minutes, so a busy moment does not end it.
+         *
+         * "Not found" gets the same patience. A job lives in the memory of
+         * the one instance that started it, and while the host runs a second
+         * instance every other poll can land there: three tries were lost to
+         * that often enough over a long transcription to end it with "This
+         * analysis expired" while it was still running. */
         const busy = httpStatus === 429 || httpStatus === 502 || httpStatus === 503 || httpStatus === 504;
-        if ((busy && retries < 8) || (httpStatus === 404 && retries < 3)) {
+        if ((busy && retries < 8) || (httpStatus === 404 && retries < 20)) {
           retries++;
-          await new Promise(resolve => window.setTimeout(resolve, Math.min(15_000, retries * 2000)));
+          await new Promise(resolve => window.setTimeout(resolve, Math.min(busy ? 15_000 : 6_000, retries * 2000)));
           continue;
         }
         throw error;

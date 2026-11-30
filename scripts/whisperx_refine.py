@@ -214,8 +214,14 @@ def frame_energy(audio):
     count = len(audio) // size
     if count == 0:
         return []
-    frames = audio[: count * size].astype(np.float64).reshape(count, size)
-    return np.sqrt((frames ** 2).mean(axis=1)).tolist()
+    # A minute at a time. Squaring three hours of audio in one go asks for
+    # nearly three gigabytes on top of the recording itself.
+    energy, block = [], int(60 / HOP)
+    for first in range(0, count, block):
+        last = min(count, first + block)
+        frames = audio[first * size: last * size].astype(np.float64).reshape(last - first, size)
+        energy.extend(np.sqrt((frames ** 2).mean(axis=1)).tolist())
+    return energy
 
 
 def silence_level(energy):

@@ -137,6 +137,21 @@ class Alignment(unittest.TestCase):
         self.assertEqual((spoken[2]["start"], spoken[2]["end"]), (3.2, 3.8))
         self.assertEqual((spoken[3]["start"], spoken[3]["end"]), (1.02, 1.48))
 
+    def test_loudness_is_the_same_worked_out_a_minute_at_a_time(self):
+        import numpy as np
+
+        rng = np.random.default_rng(7)
+        # Two and a half minutes: three blocks, the last one short, and a few
+        # samples left over that do not fill a reading.
+        audio = (rng.standard_normal(150 * refine.SAMPLE_RATE + 123) * 0.1).astype(np.float32)
+        size = int(refine.HOP * refine.SAMPLE_RATE)
+        count = len(audio) // size
+        whole = np.sqrt((audio[: count * size].astype(np.float64).reshape(count, size) ** 2).mean(axis=1))
+        energy = refine.frame_energy(audio)
+        self.assertEqual(len(energy), count)
+        self.assertTrue(np.allclose(energy, whole))
+        self.assertEqual(refine.frame_energy(audio[:10]), [])
+
     def test_steady_noise_gives_no_silence_level(self):
         self.assertIsNone(refine.silence_level([0.2, 0.21, 0.19, 0.22] * 50))
         self.assertIsNone(refine.silence_level([]))

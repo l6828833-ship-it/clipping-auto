@@ -11,7 +11,8 @@ const jobs = new Map();
 let lastPoll = 0;
 const IDLE_JOB_MS = 900_000;
 /* Two hours, as for a transcription: an hour-long part transcribed on the
- * worker in Auto language takes over an hour. */
+ * worker in Auto language takes over an hour. A caller with a longer video
+ * passes a longer allowance (`budgetMs`). */
 const MAX_JOB_MS = 2 * 3_600_000;
 
 function workerToken() {
@@ -62,7 +63,7 @@ export function youtubeWorkerAlive() {
  * worker's periodic sign of life, `onTranscribing(progress)` while it
  * transcribes.
  */
-export async function downloadWithYouTubeWorker(videoId, destination, { kind = "audio", range, analysisOnly, language, transcribe = false, onTranscribing, onAlive, signal, sourceUrl } = {}) {
+export async function downloadWithYouTubeWorker(videoId, destination, { kind = "audio", range, analysisOnly, language, transcribe = false, onTranscribing, onAlive, signal, sourceUrl, budgetMs } = {}) {
   signal?.throwIfAborted();
   /* `sourceUrl`: a Kick or Twitch link instead of a YouTube ID, for a part's audio only. */
   const link = !videoId && sourceUrl ? workerLink(sourceUrl) : null;
@@ -77,6 +78,7 @@ export async function downloadWithYouTubeWorker(videoId, destination, { kind = "
      * of speech with the large Whisper model takes longer than that, and the
      * worker reports progress the whole time. */
     const started = Date.now();
+    const allowed = Math.max(MAX_JOB_MS, Number.isFinite(budgetMs) ? budgetMs : 0);
     let timeout;
     const finish = (error, metadata) => {
       clearTimeout(timeout);
@@ -88,7 +90,7 @@ export async function downloadWithYouTubeWorker(videoId, destination, { kind = "
     const cancel = () => finish(signal.reason);
     const touch = () => {
       clearTimeout(timeout);
-      const left = started + MAX_JOB_MS - Date.now();
+      const left = started + allowed - Date.now();
       timeout = setTimeout(() => finish(new Error("The YouTube download worker timed out.")), Math.max(1_000, Math.min(IDLE_JOB_MS, left)));
     };
     touch();
@@ -203,7 +205,8 @@ export function registerYouTubeWorker(app) {
     return res.sendStatus(204);
   });
 
-  app.post(`${prefix}/:id/transcript`, express.json({ limit: "4mb" }), (req, res) => {
+  /* Timed words: about half a megabyte per hour of speech. */
+  app.post(`${prefix}/:id/transcript`, express.json({ limit: "16mb" }), (req, res) => {
     const job = jobs.get(req.params.id);
     if (job?.state !== "claimed") return unknownJob(req, res);
     if (job.kind !== "audio") return res.sendStatus(404);

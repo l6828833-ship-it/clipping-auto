@@ -8,7 +8,7 @@ import SubtitleOverlay, {
   CAPTION_FONTS, CaptionPresetPicker, captionAnchor, previewWordsFor,
 } from "@/components/SubtitleOverlay";
 import { captionAt, groupCaptionWords, type CaptionPresetId } from "@shared/captions.mjs";
-import { MAX_ANALYSIS_RANGE_SECONDS, MAX_FULL_VIDEO_SECONDS, parseAnalysisTime } from "@shared/analysis-range.mjs";
+import { LONG_VIDEO_SECONDS, MAX_ANALYSIS_RANGE_SECONDS, parseAnalysisTime } from "@shared/analysis-range.mjs";
 import {
   AI_VIDEO_STYLES, VIDEO_STYLES, allowsAutoGaming, montageCaptionStyle, punchIns,
   type GamingSplit, type OwnableCaptionField, type VideoLayout, type VideoStyleId,
@@ -229,11 +229,11 @@ function StepInput({ apiKey, layout, uploadSource, onLayoutChange, onNext }: {
   const [videoMeta, setVideoMeta] = useState<{ title: string; duration: number; uploader: string } | null>(null);
   const [stageError, setStageError] = useState("");
   const [limitAnalysis, setLimitAnalysis] = useState(true);
-  /* The video's length once the player knows it, for the full-video limit. */
+  /* The video's length once the player knows it. A full video may be any
+   * length; a long one gets a note that it takes a while. */
   const [sourceLength, setSourceLength] = useState<{ url: string; seconds: number } | null>(null);
   const knownLength = sourceLength?.url === url.trim() ? sourceLength.seconds : null;
-  const tooLongForFull = knownLength != null && knownLength > MAX_FULL_VIDEO_SECONDS;
-  useEffect(() => { if (tooLongForFull) setLimitAnalysis(true); }, [tooLongForFull]);
+  const longVideo = knownLength != null && knownLength > LONG_VIDEO_SECONDS;
   const [rangeStart, setRangeStart] = useState("0:00");
   const [rangeEnd, setRangeEnd] = useState("5:00");
   const rangeFrom = parseAnalysisTime(rangeStart);
@@ -389,7 +389,6 @@ function StepInput({ apiKey, layout, uploadSource, onLayoutChange, onNext }: {
     if (mode === "url") {
       if (!url.trim()) { toast.error("Please enter a video URL"); return; }
       if (limitAnalysis && !requestedRange) return;
-      if (!limitAnalysis && tooLongForFull) return;
       /* Already read (a save that failed is simply tried again). */
       const found = stage === "done" ? foundSoFar() : await extract();
       if (found) await saveAndContinue(found);
@@ -542,15 +541,15 @@ function StepInput({ apiKey, layout, uploadSource, onLayoutChange, onNext }: {
                     onChange={() => { setLimitAnalysis(true); resetRangeResult(); }} />
                   Part of the video
                 </label>
-                <label className={`flex items-center gap-2 ${tooLongForFull ? "opacity-50" : ""}`}>
-                  <input type="radio" name="analysis-scope" checked={!limitAnalysis} disabled={tooLongForFull}
+                <label className="flex items-center gap-2">
+                  <input type="radio" name="analysis-scope" checked={!limitAnalysis}
                     onChange={() => { setLimitAnalysis(false); resetRangeResult(); }} />
-                  Full video <span className="text-xs text-muted-foreground">(up to {MAX_FULL_VIDEO_SECONDS / 3600} hour)</span>
+                  Full video
                 </label>
               </div>
-              {tooLongForFull && knownLength != null && (
+              {longVideo && !limitAnalysis && knownLength != null && (
                 <p className="text-xs text-muted-foreground">
-                  This video is {fmt(knownLength)} long. Choose a part of up to {MAX_ANALYSIS_RANGE_SECONDS / 60} minutes.
+                  This video is {fmt(knownLength)} long. Transcribing all of it can take as long as the video itself: keep this page open until it finishes. A part of up to {MAX_ANALYSIS_RANGE_SECONDS / 60} minutes is quicker.
                 </p>
               )}
               {limitAnalysis && (

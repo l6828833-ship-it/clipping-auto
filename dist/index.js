@@ -16,7 +16,7 @@ import { cutSeconds, detectCuts, keepExpression, normaliseCuts, protectedMoments
 import { buildClipStylePrompt, buildHighlightPrompts, buildJudgePrompt, clipCountFor, countOnPeaks, detectTextLanguage, filterSpeechHighlights, formatTimedTranscript, highlightsOverlap, replayPeaks, snapHighlights, soundEvents, transcriptLines, transcriptSignalRules, transcriptWindows, voiceCount } from "../server/highlights.mjs";
 import { soundActivity } from "../server/auto-editor.mjs";
 import { buildAssFile, cleanWord, DEFAULT_CAPTION_STYLE, CAPTION_PRESET_IDS } from "../shared/captions.mjs";
-import { MAX_ANALYSIS_RANGE_SECONDS, MAX_FULL_VIDEO_SECONDS, parseAnalysisTime, wordsWithinRange } from "../shared/analysis-range.mjs";
+import { MAX_ANALYSIS_RANGE_SECONDS, parseAnalysisTime, wordsWithinRange } from "../shared/analysis-range.mjs";
 import { registerReelRoutes } from "../server/reels.mjs";
 import { registerNativeYouTube } from "../server/native-youtube.mjs";
 import { readSupabaseAuthConfig, registerSupabaseAuth } from "../server/supabase-auth.mjs";
@@ -1267,10 +1267,11 @@ async function localWhisperWords(audioPath, language = "auto", signal, onProgres
     const execution = promisify(execFile)(
       WHISPER_PYTHON, [WHISPER_SCRIPT, audioPath, language, WHISPER_MODEL],
       /* A source import passes `signal` and has its own watchdog (no
-       * progress for 10 minutes, or 2 hours in all), so a long video is not
-       * cut off at 20 minutes while it is still moving. Calls without one
-       * keep the fixed limit, since Whisper runs one job at a time. */
-      { timeout: signal ? 125 * 60_000 : 20 * 60_000, maxBuffer: 64 * 1024 * 1024, signal, killSignal: "SIGKILL",
+       * progress for 10 minutes, or the allowance for its length in all,
+       * see importBudgetMs), so a long video is not cut off while it is
+       * still moving: the limit here is only a last resort. Calls without
+       * one keep the fixed limit, since Whisper runs one job at a time. */
+      { timeout: signal ? 24 * 3_600_000 : 20 * 60_000, maxBuffer: 64 * 1024 * 1024, signal, killSignal: "SIGKILL",
         env: {
           ...process.env, CLIP_MAKER_WHISPER_PROGRESS: "1",
           /* One vCPU stays free for answering requests. With 8 threads on 4
@@ -1526,11 +1527,14 @@ async function getVideoInfo(url, signal) {
     language: /^[a-z]{2,3}(?:-[a-z]{2})?$/i.test(info.language ?? "") ? info.language.toLowerCase() : "auto"
   };
 }
-async function downloadSourceAudio(url, tmpDir, language, onTranscribing, signal) {
+async function downloadSourceAudio(url, tmpDir, language, onTranscribing, signal, seconds = 0) {
   const ytDlp = await getYtDlp();
   const ffmpeg = await getFfmpeg();
   if (!ffmpeg) throw new Error(FFMPEG_MISSING);
   const networkArgs = youtubeNetworkArgs(url);
+  /* The limits below were set for an hour of sound at most. A longer video
+   * gets more time in proportion: these are what an hour was given. */
+  const stretch = Math.max(1, (Number.isFinite(seconds) ? seconds : 0) / 3600);
   const download = async (stem, format, clientArgs = []) => {
     await runStreaming(ytDlp, [
       "--ignore-config", "--no-playlist", "--no-warnings", "--no-progress",
@@ -1538,7 +1542,7 @@ async function downloadSourceAudio(url, tmpDir, language, onTranscribing, signal
       ...YTDLP_COOKIE_ARGS, ...YT_RUNTIME_ARGS, ...networkArgs, ...clientArgs,
       "--format", format, "--ffmpeg-location", path3.dirname(ffmpeg),
       "--output", path3.join(tmpDir, `${stem}.%(ext)s`), "--", url
-    ], { timeout: 15e4, signal });
+    ], { timeout: 15e4 * stretch, signal });
     const mediaPath = await findWritten(tmpDir, `${stem}.`);
     if (!mediaPath) throw new Error("No source audio or video file was downloaded.");
     return mediaPath;
@@ -1566,7 +1570,7 @@ async function downloadSourceAudio(url, tmpDir, language, onTranscribing, signal
   await promisify(execFile)(ffmpeg, [
     "-nostdin", "-hide_banner", "-loglevel", "error", "-i", mediaPath,
     "-map", "0:a:0", "-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", "-y", audioPath
-  ], { timeout: 12e4, signal, killSignal: "SIGKILL" });
+  ], { timeout: 12e4 * stretch, signal, killSignal: "SIGKILL" });
   return { audioPath };
 }
 var captionLanguageInput = z.string().regex(/^(?:auto|[a-z]{2,3}(?:-[a-z]{2})?)$/i).transform(value => value.toLowerCase()).default("auto");
@@ -1608,7 +1612,9 @@ async function audioFromWorker(url, range, workerAudio, language, {
   const videoId = youtubeSourceId(url);
   const link = videoId ? null : workerLink(url);
   if (!(videoId || (link && workerTakesLinks())) || !youtubeWorkerAlive()) return null;
-  if (!range && !(fullDuration > 0 && fullDuration <= MAX_FULL_VIDEO_SECONDS)) return null;
+  /* A full video of any length, as long as the length is known: the time
+   * the worker is given for it grows with it. */
+  if (!range && !(fullDuration > 0)) return null;
   // For Kick and Twitch, a full video is the known range from zero.
   const workerRange = range ?? (link ? { start: 0, end: fullDuration } : null);
   if (range && prefetch) {
@@ -1623,6 +1629,7 @@ async function audioFromWorker(url, range, workerAudio, language, {
       sourceUrl: link ?? undefined,
       kind: "audio", range: workerRange ? { start: workerRange.start, duration: workerRange.end - workerRange.start } : undefined,
       language, transcribe, signal,
+      budgetMs: importBudgetMs(range ? range.end - range.start : fullDuration),
       onAlive: () => stage === "transcribing" ? reportProgress({ stage, progress }) : reportStage(stage),
       onTranscribing: (value) => {
         if (stage !== "transcribing") reportStage("transcribing");
@@ -1718,7 +1725,7 @@ async function transcribeSource(input, reportStage = () => {}, { signal, reportM
           "-t", String(media.length), "-map", "0:a:0", "-ac", "1", "-ar", "16000", "-y", audioPath
         ], { timeout: 120000, signal, killSignal: "SIGKILL" });
         return { audioPath, metadata: media.sourceInfo };
-      })() : await downloadSourceAudio(url, tmpDir, language, () => reportStage("transcribing"), signal));
+      })() : await downloadSourceAudio(url, tmpDir, language, () => reportStage("transcribing"), signal, meta.duration));
       audioPath = download.audioPath;
       if (download.metadata) {
         const { title, duration, uploader, language: sourceLanguage } = download.metadata;
@@ -1809,6 +1816,18 @@ function prefetchAnalysisVideo(url) {
 }
 const SOURCE_IMPORT_STALL_MS = 10 * 60_000;
 const SOURCE_IMPORT_HARD_CAP_MS = 120 * 60_000;
+/* How long an import of this many seconds of video may take in all. Two
+ * hours were enough while a full video could be an hour at most. A longer
+ * one gets twice its own length: about what the large Whisper model needs
+ * on a slow machine, with the WhisperX pass after it. */
+function importBudgetMs(seconds) {
+  return Math.max(SOURCE_IMPORT_HARD_CAP_MS, (Number.isFinite(seconds) && seconds > 0 ? seconds : 0) * 2_000);
+}
+/* A finished result is kept this long for the page to collect. It was five
+ * minutes, which a tab left in the background during a long transcription
+ * easily missed: the transcript was then gone and the page said the analysis
+ * had expired. */
+const SOURCE_RESULT_KEEP_MS = 2 * 3_600_000;
 var extractRouter = router({
   /**
    * POST /api/trpc/extract.videoInfo
@@ -1887,12 +1906,18 @@ var extractRouter = router({
       controller.abort();
       releaseWait();
     };
+    /* The allowance follows the length, which is known once the video's
+     * details are in (`metadata`); a selected part counts as its own length. */
+    const allowance = () => importBudgetMs(input.analysisRange
+      ? input.analysisRange.end - input.analysisRange.start : metadata.duration);
     const watch = () => {
       clearTimeout(deadline);
-      const left = SOURCE_IMPORT_HARD_CAP_MS - (Date.now() - startedAt);
+      const cap = allowance();
+      const left = cap - (Date.now() - startedAt);
       deadline = setTimeout(() => {
-        if (Date.now() - startedAt >= SOURCE_IMPORT_HARD_CAP_MS) {
-          return giveUp("Transcription took over 2 hours. Select a shorter part of the video first.");
+        if (Date.now() - startedAt >= allowance()) {
+          const hours = Math.round(allowance() / 360_000) / 10;
+          return giveUp(`Transcription took over ${hours} hours. Select a shorter part of the video first.`);
         }
         /* Waiting behind another video's transcription is not being stuck. */
         if (job.stage === "queued") return watch();
@@ -1925,7 +1950,7 @@ var extractRouter = router({
     }).finally(() => {
       clearTimeout(deadline);
       runningSourceTranscriptions--;
-      setTimeout(() => sourceTranscriptionJobs.delete(id), 5 * 60_000).unref();
+      setTimeout(() => sourceTranscriptionJobs.delete(id), SOURCE_RESULT_KEEP_MS).unref();
     });
     job.finished = Promise.race([work, earlyResult]);
     return { id };
@@ -2334,7 +2359,8 @@ var geminiRouter = router({
    * and returns the top 5 most viral/engaging clip suggestions.
    */
   detectHighlights: protectedProcedure.input(z2.object({
-    transcript: z2.string().max(300000).default(""),
+    /* Three hours of speech is about 200,000 characters with its timings. */
+    transcript: z2.string().max(3000000).default(""),
     videoId: z2.number().int().positive().optional(),
     analysisRange: analysisRangeInput.optional(),
     contentType: z2.enum(["auto", "interview", "sport", "music", "comedy", "gaming", "mixed"]).default("auto"),
