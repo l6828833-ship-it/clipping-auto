@@ -129,3 +129,36 @@ A 360p analysis copy may need downloading before the model can inspect frames. I
 Limits: sampled frames may miss brief goals or jokes. Loudness is not beat, chorus or music understanding. Visual analysis does not listen to the audio. Darija/code-switching ASR still makes mistakes, particularly with noise, overlapping voices and music; preview captions and clips before exporting. Do not promise a fixed number of highlights when evidence is insufficient.
 
 Validation: `node --test tests/media-evidence.test.mjs`; `python3 tests/whisper_quality_test.py` with Python 3.10+; `npm run build`. The 50-second sample around 6:03 of `XTcpkSnhZW0` was exercised locally. The new mixed-language configuration preserved its English passage; no human-verified Darija reference transcript was available. Full-video local evidence extraction produced 56 frames in about 13 seconds after download. Production AI selection and Linux INT8 runtime quality still need deployment validation.
+
+### WhisperX, auto-editor and what was taken from OpenShorts
+
+Three open-source tools feed the pipeline the app already had. Each is optional: when one is missing its step is skipped and the app behaves as before.
+
+| Tool | What it adds | Where |
+|------|--------------|-------|
+| [WhisperX](https://github.com/m-bain/whisperX) | Re-times every word against a phoneme model, then trims the silence at word edges. With a Hugging Face token it also labels the speakers (`S1`, `S2`, ...). The text is not changed, so the Darija model's transcript is kept. | `scripts/whisperx_refine.py`, called at the end of `scripts/whisper_words.py` (server and Mac worker) |
+| [auto-editor](https://github.com/WyattBlue/auto-editor) | Measures the loudness of the sound track. The clip picker sees laughter and applause between the words as `(loud sound, no words)` lines and ends a clip after a reaction it heard. Tighten no longer cuts a pause that holds one, and works on clips without a transcript. | `server/auto-editor.mjs`, used by `gemini.detectHighlights` and `clips.tighten` |
+| [OpenShorts](https://github.com/mutonby/openshorts) | Selection rules only: the two-second hook test, fixing context by starting earlier, and no two clips on the same point. Its code is not used; the app's own framing already follows the speaker by mouth movement where OpenShorts goes by face size. | `server/highlights.mjs` |
+
+Setup on the machine that transcribes (the Mac worker, or a local server):
+
+```bash
+uv venv --python 3.12 .venv-whisperx
+uv pip install --python .venv-whisperx/bin/python -r scripts/requirements-whisperx.txt
+.venv-whisperx/bin/python scripts/whisperx_refine.py --fetch en,ar
+```
+
+Both tools are then found in `.venv-whisperx` without further settings. WhisperX pins PyTorch 2.8, which is why it has an environment of its own. The environment is about 1 GB; the English model 360 MB and the Arabic one 2.4 GB.
+
+Speakers need a free Hugging Face token: accept the terms of `pyannote/speaker-diarization-community-1` on huggingface.co, put `HF_TOKEN=...` in `.env` (and in the worker's environment), and run the `--fetch` line again so the model is cached for `HF_HUB_OFFLINE=1`.
+
+Settings:
+
+- `CLIP_MAKER_WHISPERX=0` turns the WhisperX pass off. `CLIP_MAKER_WHISPERX_PYTHON` names another interpreter.
+- `CLIP_MAKER_WHISPERX_ALIGN=0`, `CLIP_MAKER_WHISPERX_TRIM=0`, `CLIP_MAKER_WHISPERX_DIARIZE=0` turn off one stage each.
+- `WHISPERX_ALIGN_MODEL_FR` (and `_ES`, `_DE`, `_IT`, ...) names a wav2vec2 model for one language. WhisperX's own models for French, Spanish, German and Italian are licensed CC BY-NC 4.0, so they are not used unless `CLIP_MAKER_WHISPERX_NONCOMMERCIAL=1`; those languages get the loudness trim only.
+- `CLIP_MAKER_AUTO_EDITOR` is the path of the auto-editor binary; `0` turns it off.
+
+Limits: the container image has neither tool yet. auto-editor's Linux build needs glibc 2.38, newer than the image's Debian bookworm base, and WhisperX would add PyTorch audio and pyannote to it. Videos transcribed by Groq do not pass through WhisperX. Loudness cannot tell a laugh from a door slam: the model is told it is a hint. Speaker labelling has not been run here (no token on this machine); its code path is covered by tests with a stand-in.
+
+Validation: `npm test` (46 tests), `python3 tests/whisperx_refine_test.py` and `python3 tests/whisper_quality_test.py` with Python 3.10+. Measured on two local samples against auto-editor's loudness readings: the share of word time that is really silence fell from 22% to 10% on 75 seconds of English and from 23% to 15% on 50 seconds of Darija, and the pauses of half a second or more that the timings show went from 5 to 11 and from 4 to 7.

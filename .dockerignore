@@ -10,3 +10,4 @@
 **/__pycache__
 dist/public
 ios
+.venv-whisperx

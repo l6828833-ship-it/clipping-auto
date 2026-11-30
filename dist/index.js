@@ -12,8 +12,9 @@ import { registerMediaUpload } from "../server/media-upload.mjs";
 import { registerSocialPublishing } from "../server/social-publishing.mjs";
 import { facePanelCrop, gamingPanelFilter, gamingSplitPlan, montageCaptionStyle, montageFilters, planSplit, splitKind } from "../server/montage.mjs";
 import { AI_VIDEO_STYLES, OWNABLE_CAPTION_FIELDS, VIDEO_STYLES, VIDEO_STYLE_IDS, allowsAutoGaming } from "../shared/video-styles.mjs";
-import { cutSeconds, detectCuts, keepExpression, normaliseCuts, shiftTimed } from "../server/cuts.mjs";
-import { buildClipStylePrompt, buildHighlightPrompts, buildJudgePrompt, clipCountFor, countOnPeaks, detectTextLanguage, filterSpeechHighlights, formatTimedTranscript, highlightsOverlap, replayPeaks, snapHighlights, transcriptLines, transcriptWindows } from "../server/highlights.mjs";
+import { cutSeconds, detectCuts, keepExpression, normaliseCuts, protectedMoments, shiftTimed } from "../server/cuts.mjs";
+import { buildClipStylePrompt, buildHighlightPrompts, buildJudgePrompt, clipCountFor, countOnPeaks, detectTextLanguage, filterSpeechHighlights, formatTimedTranscript, highlightsOverlap, replayPeaks, snapHighlights, soundEvents, transcriptLines, transcriptSignalRules, transcriptWindows, voiceCount } from "../server/highlights.mjs";
+import { soundActivity } from "../server/auto-editor.mjs";
 import { buildAssFile, cleanWord, DEFAULT_CAPTION_STYLE, CAPTION_PRESET_IDS } from "../shared/captions.mjs";
 import { MAX_ANALYSIS_RANGE_SECONDS, MAX_FULL_VIDEO_SECONDS, parseAnalysisTime, wordsWithinRange } from "../shared/analysis-range.mjs";
 import { registerReelRoutes } from "../server/reels.mjs";
@@ -1243,6 +1244,11 @@ var YT_PUBLIC_FALLBACK_CLIENT_ARGS = [
  */
 var YTDLP_COOKIE_FILE = (process.env.YTDLP_COOKIE_FILE ?? process.env.YT_DLP_COOKIE_FILE ?? "").trim();
 var YTDLP_COOKIE_ARGS = YTDLP_COOKIE_FILE ? ["--cookies", YTDLP_COOKIE_FILE] : [];
+/* A word's speaker label ("S1", "S2", ...), set when WhisperX told the
+ * voices apart (scripts/whisperx_refine.py). */
+function speakerOf(word) {
+  return typeof word?.speaker === "string" && /^S\d{1,2}$/.test(word.speaker) ? { speaker: word.speaker } : {};
+}
 var WHISPER_PYTHON = process.env.WHISPER_PYTHON ?? "python3";
 var WHISPER_SCRIPT = process.env.WHISPER_SCRIPT ?? path3.join(process.cwd(), "scripts", "whisper_words.py");
 var WHISPER_MODEL = process.env.WHISPER_MODEL ?? "base";
@@ -1294,7 +1300,7 @@ async function localWhisperWords(audioPath, language = "auto", signal, onProgres
   const parsed = JSON.parse(stdout);
   const words = (Array.isArray(parsed.words) ? parsed.words : []).filter(
     (w) => w && typeof w.word === "string" && w.word.trim() && Number.isFinite(w.start) && Number.isFinite(w.end) && w.end > w.start
-  ).map((w) => ({ word: w.word.trim(), start: w.start, end: w.end }));
+  ).map((w) => ({ word: w.word.trim(), start: w.start, end: w.end, ...speakerOf(w) }));
   console.log(`[Whisper] Finished self-hosted transcription (${parsed.model ?? WHISPER_MODEL}), ${words.length} timed words`);
   return { text: typeof parsed.text === "string" ? parsed.text.trim() : "", words, language: parsed.language };
 }
@@ -1591,7 +1597,7 @@ async function openAnalysisRange(url, range) {
 function cleanTimedWords(words) {
   return (Array.isArray(words) ? words : []).filter(
     (w) => w && typeof w.word === "string" && w.word.trim() && Number.isFinite(w.start) && Number.isFinite(w.end) && w.end > w.start
-  ).map((w) => ({ word: w.word.trim(), start: w.start, end: w.end }));
+  ).map((w) => ({ word: w.word.trim(), start: w.start, end: w.end, ...speakerOf(w) }));
 }
 
 /** Fetch audio or timed words through the worker. Word times for a selected
@@ -2332,7 +2338,7 @@ var geminiRouter = router({
     videoId: z2.number().int().positive().optional(),
     analysisRange: analysisRangeInput.optional(),
     contentType: z2.enum(["auto", "interview", "sport", "music", "comedy", "gaming", "mixed"]).default("auto"),
-    transcriptWords: z2.array(z2.object({ word: z2.string(), start: z2.number().nonnegative(), end: z2.number().optional() })).optional(),
+    transcriptWords: z2.array(z2.object({ word: z2.string(), start: z2.number().nonnegative(), end: z2.number().optional(), speaker: z2.string().max(4).optional() })).optional(),
     /** YouTube's most-replayed curve and chapter list, when the source has them. */
     heatmap: z2.array(z2.object({ start: z2.number(), end: z2.number(), value: z2.number() })).max(2000).optional(),
     chapters: z2.array(z2.object({ start: z2.number(), end: z2.number().optional(), title: z2.string() })).max(200).optional(),
@@ -2366,7 +2372,26 @@ var geminiRouter = router({
       ...w, start: w.start - sourceOffset, end: w.end - sourceOffset
     })) : words;
     const lines = timedWords.length >= 5 ? transcriptLines(timedWords) : [];
-    const transcript = lines.length ? formatTimedTranscript(lines)
+    const voices = voiceCount(lines);
+    /* The copy of the video the app already holds, when there is one. */
+    const hostedSource = video && input.rankingMode !== true && video.hostedStatus === "ready" && (video.hostedOffset ?? 0) <= sourceOffset
+      ? (async () => {
+        const hosted = await ensureLocalMedia(video.hostedUrl).catch(() => null);
+        const info = hosted ? await probeMedia(hosted).catch(() => null) : null;
+        const slice = hostedAnalysisSlice(info?.duration, video.hostedOffset ?? 0, range, video.duration || input.videoDuration);
+        return slice ? { file: hosted, slice } : null;
+      })() : Promise.resolve(null);
+    /* What the sound track holds between the words: laughter, applause, a
+     * shout. auto-editor measures it (server/auto-editor.mjs) and it is
+     * written into the transcript, so the model can see that a line landed. */
+    const hear = async (file, slice) => {
+      const activity = await soundActivity({ file, offset: slice.offset, duration: slice.duration, timeout: 45000 });
+      return activity ? soundEvents(activity.loud, timedWords, { duration: slice.duration }) : [];
+    };
+    let sounds = lines.length
+      ? await withinBudget(hostedSource.then(source => source ? hear(source.file, source.slice) : []), 20000).catch(() => [])
+      : [];
+    let transcript = lines.length ? formatTimedTranscript(lines, { sounds })
       : range && words.length ? timedWords.map(w => w.word).join(" ") : input.transcript;
     const allPeaks = replayPeaks(input.heatmap);
     const peaks = range ? allPeaks.filter(p => p.end > range.start && p.start < range.end).map(p => ({
@@ -2384,7 +2409,9 @@ var geminiRouter = router({
       // A few alternate candidates survive timing adjustments and deduping.
       count: Math.min(12, targetCount + 3),
       videoTitle: input.sourceTitle ?? "",
-      channel: input.channel ?? ""
+      channel: input.channel ?? "",
+      voices,
+      sounds: sounds.length > 0
     });
     const timingNote = lines.length
       ? `Each transcript line is "[start-end] text" in seconds. Start a clip at the start of one line and end it at the end of a later line.`
@@ -2425,8 +2452,11 @@ Rules: return exactly 3 highlights sorted from strongest to weakest. Every endTi
       const perPart = parts.length ? Math.min(6, Math.max(3, Math.ceil(targetCount * 2 / parts.length) + 1)) : 0;
       const searchPart = async (part) => {
         const from = part[0].start, to = part[part.length - 1].end;
+        const heardHere = sounds.filter(s => s.end > from && s.start < to);
         const p = buildHighlightPrompts({
-          transcript: formatTimedTranscript(part),
+          voices: voiceCount(part),
+          sounds: heardHere.length > 0,
+          transcript: formatTimedTranscript(part, { sounds: heardHere }),
           timed: true,
           videoDuration: analysisDuration,
           peaks: peaks.filter(pk => pk.end > from && pk.start < to),
@@ -2457,12 +2487,8 @@ Rules: return exactly 3 highlights sorted from strongest to weakest. Every endTi
         try {
           let file = null;
           let slice = null;
-          if (video.hostedStatus === "ready" && (video.hostedOffset ?? 0) <= sourceOffset) {
-            const hosted = await ensureLocalMedia(video.hostedUrl).catch(() => null);
-            const info = hosted ? await probeMedia(hosted).catch(() => null) : null;
-            slice = hostedAnalysisSlice(info?.duration, video.hostedOffset ?? 0, range, video.duration || input.videoDuration);
-            if (slice) file = hosted;
-          }
+          const held = await hostedSource;
+          if (held) ({ file, slice } = held);
           if (!file && range && video.sourceType === "url") {
             const selected = await withinBudget(openAnalysisRange(video.sourceUrl, range), 60000);
             file = selected.file;
@@ -2475,8 +2501,16 @@ Rules: return exactly 3 highlights sorted from strongest to weakest. Every endTi
           }
           const ffmpeg = await findFfmpeg();
           if (file && slice?.duration > 0 && ffmpeg) {
-            const evidence = await readMediaEvidence({ file, ...slice, ffmpeg, peaks,
-              deadline: Math.min(deadline - 90000, Date.now() + 60000) });
+            /* A video that was only just fetched has not been listened to yet. */
+            const [evidence, heardLate] = await Promise.all([
+              readMediaEvidence({ file, ...slice, ffmpeg, peaks,
+                deadline: Math.min(deadline - 90000, Date.now() + 60000) }),
+              !sounds.length && lines.length ? withinBudget(hear(file, slice), 30000).catch(() => []) : [],
+            ]);
+            if (heardLate.length) {
+              sounds = heardLate;
+              transcript = formatTimedTranscript(lines, { sounds });
+            }
             if (evidence.frames.length >= 2) media = { ...evidence, file, ...slice, ffmpeg };
           }
           if (!media) visualWarning = "Video frames are unavailable. These suggestions use speech only.";
@@ -2490,8 +2524,9 @@ Rules: return exactly 3 highlights sorted from strongest to weakest. Every endTi
       if (!media && transcript.trim().length < 10) {
         throw new TRPCError3({ code: "PRECONDITION_FAILED", message: "No usable speech or video frames were available. Upload a video excerpt for visual analysis, or choose clip times manually." });
       }
+      const signalRules = transcriptSignalRules({ voices, sounds: sounds.length > 0 });
       const messages = media ? [
-        { role: "system", content: `${MEDIA_EDITOR_RULES}\n${languageRule}` },
+        { role: "system", content: `${MEDIA_EDITOR_RULES}\n${signalRules ? `${signalRules}\n` : ""}${languageRule}` },
         { role: "user", content: [
           { type: "text", text: `Video: ${input.sourceTitle || video.title || "Untitled"}. Requested type: ${input.contentType} (auto means classify the evidence). Duration: ${media.duration}s. Suggest ${Math.min(12, targetCount + 3)} candidates for ${targetCount} final clips. All supplied times are seconds from the beginning of the selected video or excerpt. Return startTime and endTime as numbers on that same timeline. Transcript:\n${transcript || "No speech detected."}\nLoudness peaks (seconds/dB, NOT music recognition): ${JSON.stringify(media.sound)}\nReplay peaks: ${JSON.stringify(peaks)}\nFrame-change times: ${media.motion.map(p => p.time).join(", ") || "none"}. Compare nearby frames on both sides of a change for action, a short reveal or a reaction. Sampled frames follow; do not assume they show every event in the video.` },
           ...frameContent(media.frames)
@@ -2570,6 +2605,7 @@ Rules: return exactly 3 highlights sorted from strongest to weakest. Every endTi
       const spoken = transcript.trim().length >= 10 ? filterSpeechHighlights(highlights.filter(h => h.evidence === "speech" && inBounds(h)), timedWords) : [];
       const snapped = filterSpeechHighlights(snapHighlights(spoken, timedWords, {
         videoDuration: duration,
+        sounds,
         ...(rankingMode ? { minSeconds: 5, maxSeconds: 15, reach: 2, growTo: 0 } : {}),
       }), timedWords);
       // Deduplicate the combined list without moving visual events to speech.
@@ -2587,7 +2623,7 @@ Rules: return exactly 3 highlights sorted from strongest to weakest. Every endTi
         try {
           const candidates = pool.slice(0, 18);
           if (bestReaction && !candidates.includes(bestReaction)) candidates[17] = bestReaction;
-          const judge = buildJudgePrompt({ candidates, lines, count: targetCount,
+          const judge = buildJudgePrompt({ candidates, lines, count: targetCount, sounds,
             videoTitle: input.sourceTitle || video?.title || "", languageInstruction: languageRule });
           const { response: verdict } = await aiAnswer({
             model: aiModel(),
@@ -2640,6 +2676,7 @@ Rules: return exactly 3 highlights sorted from strongest to weakest. Every endTi
             .map(clip => ({ ...clip, evidence: "speech" }));
           const fitted = filterSpeechHighlights(snapHighlights(filterSpeechHighlights(extra, timedWords), timedWords, {
             videoDuration: duration,
+            sounds,
             ...(rankingMode ? { minSeconds: 5, maxSeconds: 15, reach: 2, growTo: 0 } : {}),
           }), timedWords);
           for (const h of fitted.sort((a, b) => b.engagementScore - a.engagementScore)) {
@@ -2663,8 +2700,15 @@ Rules: return exactly 3 highlights sorted from strongest to weakest. Every endTi
         });
       }
       if (input.autoStyle && !rankingMode) ordered = await selectClipStyles(ordered, lines, deadline);
+      const heardReactions = sounds.filter(s => s.kind !== "noise").length;
+      if (voices > 1 || sounds.length) {
+        console.log(`[AI] Signals: speakers=${voices}, reactions heard=${heardReactions}, clips ending on one=${ordered.filter(h => h.soundReaction).length}`);
+      }
       return {
         hasWordTimings: lines.length > 0,
+        /* What the picker had besides the words: voices told apart by
+         * WhisperX and reactions heard by auto-editor. */
+        signals: { speakers: voices, soundReactions: heardReactions },
         heatPeaksUsed: countOnPeaks(ordered, peaks),
         highlights: range ? ordered.map(clip => ({
           ...clip,
@@ -4858,7 +4902,8 @@ var appRouter = router({
       transcriptWords: z4.array(z4.object({
         word: z4.string(),
         start: z4.number(),
-        end: z4.number()
+        end: z4.number(),
+        speaker: z4.string().max(4).optional()
       })).optional(),
       captionLanguage: captionLanguageInput,
       /**
@@ -5598,12 +5643,30 @@ var appRouter = router({
       const words = (Array.isArray(timed) ? timed : [])
         .map((w) => ({ word: w.word, start: w.start - clip.startTime, end: w.end - clip.startTime }))
         .filter((w) => w.end > 0 && w.start < duration);
-      if (words.length < 2) {
+      /* The sound track has a say as well (server/auto-editor.mjs): a pause
+       * is cut only where nothing as loud as speech is heard in it, so the
+       * laugh after a punchline stays. Without it, the words decide alone. */
+      let sound = null;
+      if (video?.hostedStatus === "ready" && clip.startTime >= (video.hostedOffset ?? 0) - 0.15) {
+        try {
+          const hostedPath = await ensureLocalMedia(video.hostedUrl);
+          sound = await withinBudget(soundActivity({
+            file: hostedPath, offset: Math.max(0, clip.startTime - (video.hostedOffset ?? 0)), duration, timeout: 40000
+          }), 45000);
+        } catch (error) {
+          console.warn(`[Sound] Clip ${clip.id} was tightened from its words only: ${String(error?.message ?? error).slice(0, 160)}`);
+        }
+      }
+      if (words.length < 2 && !sound) {
         throw new TRPCError5({ code: "PRECONDITION_FAILED", message: "This clip has no word timings yet. Turn on captions or transcribe it first, then tighten." });
       }
-      const cuts = detectCuts(words, duration);
+      const cuts = detectCuts(words, duration, { loud: sound?.loud, audible: sound?.audible });
       await updateClip(clip.id, { cuts: cuts.length ? cuts : null, ...(cuts.length || clip.cuts ? rerender : {}) });
-      return { cuts, removedSeconds: Math.round(cutSeconds(cuts) * 10) / 10, duration };
+      return {
+        cuts, removedSeconds: Math.round(cutSeconds(cuts) * 10) / 10, duration,
+        /* Pauses left alone because something was heard in them. */
+        soundChecked: Boolean(sound), keptMoments: sound ? protectedMoments(words, duration, sound.loud) : 0
+      };
     }),
     autoFrame: protectedProcedure.input(z4.object({ id: z4.number() })).mutation(async ({ input, ctx }) => {
       const clip = await getClipById(input.id, ctx.user.id);
@@ -5720,6 +5783,7 @@ var appRouter = router({
         word: z4.string(),
         start: z4.number(),
         end: z4.number(),
+        speaker: z4.string().max(4).optional(),
         // Per-caption position override, percent of frame (0-100).
         posX: z4.number().min(0).max(100).optional(),
         posY: z4.number().min(0).max(100).optional()

@@ -218,13 +218,16 @@ function ClipEditorModal({
     setLayout(chosen);
     saveLayout.mutate({ id: clip.id, layout: chosen });
   };
-  /** Jump cuts: the server finds pauses and filler sounds from the word timings. */
+  /** Jump cuts: the server finds pauses and filler sounds from the word
+   * timings, and leaves a pause alone when the sound track holds a laugh or
+   * another reaction in it (`keptMoments`). */
   const tighten = trpc.clips.tighten.useMutation({
-    onSuccess: (data: { cuts: { start: number; end: number }[]; removedSeconds: number; duration: number }, vars: { enabled?: boolean }) => {
+    onSuccess: (data: { cuts: { start: number; end: number }[]; removedSeconds: number; duration: number; keptMoments?: number }, vars: { enabled?: boolean }) => {
       setCuts(data.cuts);
+      const kept = data.keptMoments ? ` Kept ${data.keptMoments} reaction${data.keptMoments === 1 ? "" : "s"} heard between the words.` : "";
       if (vars.enabled === false) toast.success("Cuts removed. The export is the full clip again.");
-      else if (data.cuts.length === 0) toast.info("No pauses long enough to cut in this clip.");
-      else toast.success(`Removed ${data.removedSeconds}s of pauses in ${data.cuts.length} cut${data.cuts.length === 1 ? "" : "s"}. The export will be ${(data.duration - data.removedSeconds).toFixed(1)}s.`);
+      else if (data.cuts.length === 0) toast.info(`No pauses long enough to cut in this clip.${kept}`);
+      else toast.success(`Removed ${data.removedSeconds}s of pauses in ${data.cuts.length} cut${data.cuts.length === 1 ? "" : "s"}. The export will be ${(data.duration - data.removedSeconds).toFixed(1)}s.${kept}`);
     },
     onError: (err: { message: string }) => toast.error(err.message),
   });

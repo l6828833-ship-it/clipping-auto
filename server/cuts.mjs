@@ -37,20 +37,71 @@ export function cutSeconds(cuts) {
   return cuts.reduce((sum, c) => sum + c.end - c.start, 0);
 }
 
+/** The parts of `range` that none of `blocks` covers. */
+export function subtractRanges(range, blocks) {
+  let parts = [{ start: range.start, end: range.end }];
+  for (const b of blocks) {
+    parts = parts.flatMap((p) => (b.end <= p.start || b.start >= p.end ? [p] : [
+      ...(b.start > p.start ? [{ start: p.start, end: b.start }] : []),
+      ...(b.end < p.end ? [{ start: b.end, end: p.end }] : []),
+    ]));
+  }
+  return parts;
+}
+
+const usableWord = (duration) => (w) => Number.isFinite(w.start) && Number.isFinite(w.end) && w.end > w.start && w.end > 0 && w.start < duration;
+const total = (ranges) => ranges.reduce((sum, r) => sum + Math.max(0, r.end - r.start), 0);
+
+/**
+ * What the sound track says may not be cut: the stretches auto-editor heard
+ * something in (`loud`, clip-relative, see server/auto-editor.mjs), less the
+ * filler sounds, which are heard but are meant to go.
+ *
+ * Word timings alone call every gap between two words dead air. A laugh, a
+ * gasp, applause or a slammed table sits in exactly such a gap, and is the
+ * payoff of the clip. Returns null when the sound cannot tell the two apart:
+ * under music or steady noise everything is loud, and the word timings are
+ * then the better guide.
+ */
+export function heardRanges(loud, words, duration) {
+  if (!Array.isArray(loud) || !(duration > 0)) return null;
+  const ranges = loud
+    .map((r) => ({ start: Math.max(0, Number(r?.start)), end: Math.min(duration, Number(r?.end)) }))
+    .filter((r) => Number.isFinite(r.start) && Number.isFinite(r.end) && r.end > r.start);
+  if (total(ranges) > duration * 0.92) return null;
+  const fillers = (words ?? []).filter(usableWord(duration)).filter((w) => FILLERS.has(bare(w.word)))
+    .map((w) => ({ start: w.start - 0.05, end: w.end + 0.05 }));
+  return ranges.flatMap((r) => subtractRanges(r, fillers)).filter((r) => r.end - r.start >= 0.15);
+}
+
 /**
  * Finds pauses and fillers to remove.
  *
  * `words` are `{ word, start, end }` in clip-relative seconds. A pause longer
  * than `minPause` is trimmed so `keepPause` of it remains, split unevenly:
  * more after the previous word (speech tails off) than before the next one.
+ *
+ * With `loud` (the stretches as loud as speech, from server/auto-editor.mjs)
+ * a pause is only cut where nothing that loud happens in it, so a laugh or a
+ * gasp between two sentences survives. Without words, `audible` (everything
+ * above silence) takes their place: the quiet stretches are the pauses.
  */
-export function detectCuts(words, duration, { minPause = 0.6, keepPause = 0.3, edgePause = 0.9 } = {}) {
+export function detectCuts(words, duration, { minPause = 0.6, keepPause = 0.3, edgePause = 0.9, loud = null, audible = null } = {}) {
+  const heard = heardRanges(loud, words, duration);
   const spoken = (words ?? [])
-    .filter((w) => Number.isFinite(w.start) && Number.isFinite(w.end) && w.end > w.start && w.end > 0 && w.start < duration)
+    .filter(usableWord(duration))
     .filter((w) => !FILLERS.has(bare(w.word)) && bare(w.word))
     .sort((a, b) => a.start - b.start);
-  if (spoken.length < 2) return [];
   const after = keepPause * 0.6, before = keepPause * 0.4;
+  if (spoken.length < 2) {
+    /* No transcript to go by: cut the long silences the sound track shows. */
+    const present = heardRanges(audible ?? loud, [], duration);
+    if (!present?.length) return [];
+    const quiet = subtractRanges({ start: 0, end: duration }, present)
+      .filter((q) => q.end - q.start >= Math.max(minPause, 0.8))
+      .map((q) => ({ start: q.start === 0 ? 0 : q.start + after, end: q.end >= duration ? duration : q.end - before }));
+    return normaliseCuts(quiet, duration);
+  }
   const cuts = [];
   /* Silence before the first word and after the last. A little is kept so
    * the clip does not start on a clipped consonant. */
@@ -62,7 +113,24 @@ export function detectCuts(words, duration, { minPause = 0.6, keepPause = 0.3, e
   }
   const last = spoken[spoken.length - 1];
   if (duration - last.end > edgePause) cuts.push({ start: last.end + 0.45, end: duration });
-  return normaliseCuts(cuts, duration);
+  if (!heard) return normaliseCuts(cuts, duration);
+  /* Keep a breath of quiet on each side of what was heard, so a laugh is
+   * not cut off at its first and last frame. */
+  const guard = heard.map((r) => ({ start: r.start - 0.08, end: r.end + 0.12 }));
+  const quietOnly = cuts.flatMap((cut) => subtractRanges(cut, guard)).filter((c) => c.end - c.start >= 0.25);
+  return normaliseCuts(quietOnly, duration);
+}
+
+/**
+ * How many audible moments the sound track saved from the word-based cuts:
+ * the number of would-be cuts that were shortened or dropped because
+ * something was heard in them.
+ */
+export function protectedMoments(words, duration, loud, options = {}) {
+  const plain = detectCuts(words, duration, { ...options, loud: null });
+  const heard = heardRanges(loud, words, duration);
+  if (!heard) return 0;
+  return plain.filter((cut) => heard.some((r) => Math.min(r.end, cut.end) - Math.max(r.start, cut.start) >= 0.15)).length;
 }
 
 /** Maps a time on the original clip to the time after the cuts are removed. */

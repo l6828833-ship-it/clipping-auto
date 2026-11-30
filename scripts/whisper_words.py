@@ -36,17 +36,27 @@ Environment:
   CLIP_MAKER_HOSTED_TEXT        "openai": the text comes from OpenAI and only the
                                 word timings are worked out here (see
                                 hosted_transcribe.py). The server sets it.
+  CLIP_MAKER_WHISPERX           "0" skips the WhisperX pass that re-times every
+                                word against a phoneme model and, with HF_TOKEN,
+                                labels the speakers (see whisperx_refine.py).
+                                It runs by itself when WhisperX is installed
+  CLIP_MAKER_WHISPERX_PYTHON    the Python that has WhisperX (default: the
+                                project's .venv-whisperx, else this one)
 """
 
 import bisect
+import gc
+import importlib.util
 import json
 import math
 import os
 from pathlib import Path
 import platform
 import re
+import subprocess
 import sys
 import tempfile
+import threading
 import zlib
 
 import numpy as np
@@ -72,8 +82,125 @@ ALWAYS_HALLUCINATED = re.compile(r"ترجمة\s+نانسي|نانسي\s+قنقر
 OFTEN_HALLUCINATED = re.compile(r"اشتركوا في القناة|شكرا(?:ً)? (?:على|ل)المشاهدة|لا تنسوا الاشتراك|thanks for watching", re.I)
 
 
+# Share of the progress bar that transcription fills. The WhisperX pass, when
+# there is one, takes the rest (see `refine`).
+PROGRESS_SHARE = 1.0
+REFINE_SHARE = 0.15
+
+
 def log(message: str) -> None:
     print(message, file=sys.stderr, flush=True)
+
+
+def report_progress(fraction: float) -> None:
+    log(f"clip-maker-progress:{max(0.0, min(1.0, fraction)) * PROGRESS_SHARE:.4f}")
+
+
+def whisperx_python() -> str | None:
+    """The interpreter that can run whisperx_refine.py, or None. WhisperX
+    pins its own PyTorch, so it usually lives in an environment of its own."""
+    if os.environ.get("CLIP_MAKER_WHISPERX") == "0":
+        return None
+    chosen = (os.environ.get("CLIP_MAKER_WHISPERX_PYTHON") or "").strip()
+    if chosen:
+        return chosen if os.path.isfile(chosen) else None
+    local = Path(__file__).resolve().parent.parent / ".venv-whisperx" / "bin" / "python"
+    if local.is_file():
+        return str(local)
+    try:
+        return sys.executable if importlib.util.find_spec("whisperx") else None
+    except (ImportError, ValueError):
+        return None
+
+
+def refine(audio_path: str, payload: dict, duration: float, python: str | None) -> dict:
+    """Passes a finished transcript through WhisperX (whisperx_refine.py):
+    the same words come back with exact times and, when voices could be told
+    apart, a speaker each. Whatever goes wrong there, the transcript is
+    returned as it was: this step only ever improves a result."""
+    words = payload.get("words") or []
+    if not python or len(words) < 2:
+        return payload
+    script = str(Path(__file__).resolve().parent / "whisperx_refine.py")
+    try:
+        process = subprocess.Popen(
+            [python, script, audio_path, "-", str(payload.get("language") or "")],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8")
+    except OSError as exc:
+        log(f"whisperx: could not start: {exc}")
+        return payload
+
+    def relay() -> None:
+        for line in process.stderr:
+            line = line.rstrip()
+            if line.startswith("whisperx-progress:"):
+                try:
+                    done = float(line.split(":", 1)[1])
+                except ValueError:
+                    continue
+                if os.environ.get("CLIP_MAKER_WHISPER_PROGRESS") == "1":
+                    log(f"clip-maker-progress:{min(1.0, PROGRESS_SHARE + (1 - PROGRESS_SHARE) * done):.4f}")
+            elif line.startswith("whisperx:"):
+                log(line)
+
+    reader = threading.Thread(target=relay, daemon=True)
+    reader.start()
+    # Alignment runs many times faster than the audio plays; telling voices
+    # apart on a CPU can take as long as the audio.
+    expired = threading.Event()
+
+    def stop() -> None:
+        expired.set()
+        process.kill()
+
+    limit = threading.Timer(max(900.0, duration * 2.5), stop)
+    limit.start()
+    output = ""
+    try:
+        # stderr belongs to `relay`: communicate() would read it as well and
+        # the two would each get half of the lines.
+        process.stdin.write(json.dumps({"words": words, "language": payload.get("language")}, ensure_ascii=False))
+        process.stdin.close()
+        output = process.stdout.read()
+    except OSError as exc:
+        log(f"whisperx: stopped early: {exc}")
+    finally:
+        process.wait()
+        limit.cancel()
+        reader.join(timeout=5)
+        for pipe in (process.stdin, process.stdout, process.stderr):
+            try:
+                pipe.close()
+            except OSError:
+                pass
+    if expired.is_set():
+        log("whisperx: took too long; keeping Whisper's word times")
+        return payload
+    if process.returncode != 0:
+        log("whisperx: failed; keeping Whisper's word times")
+        return payload
+    try:
+        refined = json.loads(output)
+        better = refined["words"]
+        # The same words in the same order, or nothing is taken from it.
+        if len(better) != len(words) or any(a["word"] != b["word"] for a, b in zip(words, better)):
+            raise ValueError("the words came back changed")
+        if any(not (math.isfinite(w["start"]) and math.isfinite(w["end"]) and w["end"] > w["start"]) for w in better):
+            raise ValueError("a word came back without a usable time")
+    except (ValueError, KeyError, TypeError) as exc:
+        log(f"whisperx: unusable answer ({exc}); keeping Whisper's word times")
+        return payload
+    result = dict(payload, words=[
+        {"word": w["word"], "start": round(float(w["start"]), 3), "end": round(float(w["end"]), 3),
+         **({"speaker": w["speaker"]} if isinstance(w.get("speaker"), str) and w["speaker"] else {})}
+        for w in better])
+    if refined.get("aligned"):
+        result["aligned"] = "whisperx"
+    elif refined.get("trimmed"):
+        result["aligned"] = "loudness"
+    if isinstance(refined.get("speakers"), int) and refined["speakers"] > 1:
+        result["speakers"] = refined["speakers"]
+    return result
 
 
 def total_ram_gb() -> float:
@@ -698,7 +825,7 @@ def transcribe_hosted(audio, spans, locale: str, language: str | None) -> dict:
 
     def progress(fraction: float) -> None:
         if show:
-            log(f"clip-maker-progress:{min(1.0, fraction):.4f}")
+            report_progress(fraction)
 
     log(f"whisper: text from {hosted.model_name()} in {len(pieces)} pieces, timings from {aligner.name} "
         f"language={language}")
@@ -749,10 +876,20 @@ def main() -> None:
         json.dump({"text": "", "words": [], "language": None}, sys.stdout, ensure_ascii=False)
         return
 
+    # WhisperX re-times the words afterwards when it is installed; the
+    # progress bar keeps a share for it.
+    global PROGRESS_SHARE
+    refiner = whisperx_python()
+    if refiner:
+        PROGRESS_SHARE = 1.0 - REFINE_SHARE
+
     language = locale.split("-", 1)[0]
     language = language if language in LANGUAGES else None
     if os.environ.get("CLIP_MAKER_HOSTED_TEXT") == "openai":
-        json.dump(transcribe_hosted(audio, spans, locale, language), sys.stdout, ensure_ascii=False)
+        payload = transcribe_hosted(audio, spans, locale, language)
+        del audio
+        gc.collect()
+        json.dump(refine(audio_path, payload, duration, refiner), sys.stdout, ensure_ascii=False)
         return
     engine = None
     if language is None:
@@ -844,7 +981,7 @@ def main() -> None:
     if engine.use_int8 and batch > 1 and pieces:
         # Batched: one encoder pass for several pieces. Same model and
         # settings; the windows go through together instead of one by one.
-        progress = (lambda t: log(f"clip-maker-progress:{min(1.0, t / duration):.4f}")) if report else None
+        progress = (lambda t: report_progress(t / duration)) if report else None
         words = decode_batched(engine, audio, pieces, batch, spans, options, progress)
         texts.append(" ".join(w["word"] for w in words))
         pieces = []
@@ -857,7 +994,7 @@ def main() -> None:
             if len(words) > before:
                 texts.append(" ".join(w["word"] for w in words[before:]))
         if report:
-            log(f"clip-maker-progress:{end / duration:.4f}")
+            report_progress(end / duration)
 
     cleaned = drop_loops(words)
     if len(cleaned) < len(words):
@@ -865,9 +1002,12 @@ def main() -> None:
         words = cleaned
         texts = [" ".join(w["word"] for w in words)]
     # "ar-ma" when the speech is Darija, so titles and later captions follow it.
-    json.dump({"text": " ".join(texts).strip(), "words": words,
-               "language": "ar-ma" if locale == "ar-ma" else language, "model": model_name},
-              sys.stdout, ensure_ascii=False)
+    payload = {"text": " ".join(texts).strip(), "words": words,
+               "language": "ar-ma" if locale == "ar-ma" else language, "model": model_name}
+    # The Whisper model is done: free it before the alignment model loads.
+    del engine, audio
+    gc.collect()
+    json.dump(refine(audio_path, payload, duration, refiner), sys.stdout, ensure_ascii=False)
 
 
 if __name__ == "__main__":

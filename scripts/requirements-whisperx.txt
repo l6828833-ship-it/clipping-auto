@@ -1,0 +1,12 @@
+# The WhisperX pass and auto-editor (scripts/whisperx_refine.py,
+# server/auto-editor.mjs). WhisperX pins PyTorch 2.8, so on a machine whose
+# Whisper environment has another PyTorch these go into one of their own:
+#
+#   uv venv --python 3.12 .venv-whisperx
+#   uv pip install --python .venv-whisperx/bin/python -r scripts/requirements-whisperx.txt
+#   .venv-whisperx/bin/python scripts/whisperx_refine.py --fetch en,ar
+#
+# Both are found there by themselves. auto-editor is one self-contained
+# binary; its Linux build needs glibc 2.38 or newer.
+whisperx==3.8.6
+auto-editor==31.11.0
