@@ -3871,6 +3871,9 @@ function normaliseSegments(segments, duration, base) {
       ...(Array.isArray(s.dual) && s.dual.length === 2 ? { dual: s.dual } : {}),
       /* Facecam + Gameplay: a stretch shown split. */
       ...(s.split === true ? { split: true } : {}),
+      /* A shot with nobody to follow: the whole frame on a blurred copy of
+       * itself instead of a crop (see blurFitFilter). */
+      ...(s.fit === "blur" ? { fit: "blur" } : {}),
       start: Math.max(0, Math.min(duration, s.start)),
       end: Math.max(0, Math.min(duration, s.end)),
       // Kept so a clamped segment can be re-parameterised onto its own curve.
@@ -3896,6 +3899,7 @@ function normaliseSegments(segments, duration, base) {
       ease: seg.ease,
       easeFrom: seg.easeFrom,
       easeTo: seg.easeTo,
+      ...(seg.fit ? { fit: seg.fit } : {}),
       start: seg.rawStart,
       end: seg.rawEnd
     };
@@ -3909,7 +3913,47 @@ function normaliseSegments(segments, duration, base) {
   if (duration - cursor > 0.05) out.push({ ...base, start: cursor, end: duration });
   return out.length > 0 ? out : [full];
 }
-function buildCropFilter(crop, srcW = 0, srcH = 0) {
+/* Share of the frame's height the picture takes on a blurred backdrop, when
+ * its full width would give it less. A 16:9 picture at full width is a strip
+ * under a third of a 9:16 screen; at 42% it is readable and loses an eighth
+ * of its width on each side. */
+var BLUR_FIT_HEIGHT = 0.42;
+/** Whether a source is wide enough for the blurred backdrop to show. */
+function canBlurFit(srcW, srcH) {
+  return srcW > 0 && srcH > 0 && srcW * TARGET_H > srcH * TARGET_W * 1.02;
+}
+/**
+ * The whole picture on a blurred, enlarged copy of itself.
+ *
+ * For a shot with nobody to follow (a screen, a wide shot, a pitch, a
+ * product): a 9:16 crop of it keeps the middle third and hopes. This is the
+ * layout OpenShorts (github.com/mutonby/openshorts) gives such shots.
+ *
+ * Returns a filter graph with one input and one output, so it can stand
+ * wherever a crop chain stands; `tag` keeps its labels apart when a clip has
+ * several such stretches. The backdrop is blurred at a quarter of the size:
+ * the detail is thrown away anyway, and a full-size blur costs sixteen times
+ * as much.
+ */
+function blurFitFilter(srcW, srcH, tag = "") {
+  const even = (n) => Math.max(2, 2 * Math.round(n / 2));
+  const fullH = even(TARGET_W * srcH / srcW);
+  const wantH = even(TARGET_H * BLUR_FIT_HEIGHT);
+  const height = Math.min(TARGET_H, Math.max(fullH, wantH));
+  const picture = fullH >= wantH
+    ? `scale=${TARGET_W}:${height}:flags=lanczos`
+    : `scale=${even(height * srcW / srcH)}:${height}:flags=lanczos,crop=${TARGET_W}:${height}`;
+  const smallW = even(TARGET_W / 4), smallH = even(TARGET_H / 4);
+  const label = `bf${tag}`;
+  return [
+    `split=2[${label}s][${label}p]`,
+    `[${label}s]scale=${smallW}:${smallH}:force_original_aspect_ratio=increase:flags=bilinear,crop=${smallW}:${smallH},gblur=sigma=20,scale=${TARGET_W}:${TARGET_H}:flags=bilinear,eq=brightness=-0.07[${label}b]`,
+    `[${label}p]${picture}[${label}f]`,
+    `[${label}b][${label}f]overlay=0:${Math.round((TARGET_H - height) / 2)},setsar=1`
+  ].join(";");
+}
+function buildCropFilter(crop, srcW = 0, srcH = 0, tag = "") {
+  if (crop.fit === "blur" && canBlurFit(srcW, srcH)) return blurFitFilter(srcW, srcH, tag);
   /*
    * Zoom for a 9:16 export.
    *
@@ -4151,9 +4195,13 @@ async function analyseFraming(hostedPath, startInFile, duration, mode) {
   ));
   const result = JSON.parse(stdout);
   const segments = Array.isArray(result.segments) ? result.segments : [];
-  const found = segments.length > 0 && (result.faceCoverage ?? 0) >= 0.15;
+  /* Too few faces to trust the framing, unless the plan is exactly that:
+   * nobody to follow, so the whole frame is shown on a blurred backdrop. */
+  const fitted = segments.filter((seg) => seg.fit === "blur").length;
+  const found = segments.length > 0 && ((result.faceCoverage ?? 0) >= 0.15 || fitted > 0);
   return {
     found, segments: found ? segments : [], faceCoverage: result.faceCoverage ?? 0, shots: result.shots ?? 0, reason: result.reason ?? null,
+    fitted: found ? fitted : 0,
     width: meta.width, height: meta.height,
     /* A game stream with a facecam: where the facecam is, and when the
      * camera fills the screen instead (scripts/auto_frame.py). */
@@ -4251,8 +4299,12 @@ async function renderClipFromHostedNow(opts) {
   const segments = hostedMeta && hostedMeta.width > 0 && hostedMeta.height > 0 ? normalised.flatMap(
     (s) => isAnimated(s) ? splitForZoomCap(s, hostedMeta.width, hostedMeta.height) : [s]
   ) : normalised;
+  /* The blurred backdrop is for the full 9:16 frame. A split-screen panel is
+   * wide enough already and has a layout of its own. */
+  if (split || smartDual) for (const seg of segments) delete seg.fit;
   const moving = segments.some(isAnimated);
-  const segmentKey = segments.length > 1 || moving ? crypto2.createHash("sha1").update(JSON.stringify(segments)).digest("hex").slice(0, 8) : "static";
+  const segmentKey = segments.length > 1 || moving || segments.some((seg) => seg.fit)
+    ? crypto2.createHash("sha1").update(JSON.stringify(segments)).digest("hex").slice(0, 8) : "static";
   const styleKey = styleId === "normal" ? null : {
     style: styleId, bg: opts.layout.backgroundPath ? path5.basename(opts.layout.backgroundPath) : null, people: opts.layout.people ?? null,
     ...(opts.layout.gaming ? { gaming: opts.layout.gaming, fillPanels: true } : {}),
@@ -4323,8 +4375,8 @@ async function renderClipFromHostedNow(opts) {
         TARGET_H = fullHeight;
       }
     };
-    const framingFor = (seg) => {
-      if (!isAnimated(seg)) return buildCropFilter(seg, hostedMeta?.width ?? 0, hostedMeta?.height ?? 0);
+    const framingFor = (seg, index = "") => {
+      if (!isAnimated(seg)) return buildCropFilter(seg, hostedMeta?.width ?? 0, hostedMeta?.height ?? 0, index);
       const animated = buildAnimatedCropFilter({
         segment: seg,
         srcW: hostedMeta?.width ?? 0,
@@ -4380,7 +4432,7 @@ async function renderClipFromHostedNow(opts) {
             `[g${i}t][g${i}l]vstack=inputs=2,setsar=1[v${i}]`
           ].join(";");
         }
-        if (!seg.dual) return `${piece},${framingFor(seg)},setsar=1,format=yuv420p[v${i}]`;
+        if (!seg.dual) return `${piece},${framingFor(seg, i)},setsar=1,format=yuv420p[v${i}]`;
         /* Two people: each gets a half, left person on top. */
         return [
           `${piece},split=2[d${i}a][d${i}b]`,
@@ -5243,7 +5295,9 @@ var appRouter = router({
          * segment has been split so each piece keeps the original pacing.
          */
         easeFrom: z4.number().min(0).max(1).optional(),
-        easeTo: z4.number().min(0).max(1).optional()
+        easeTo: z4.number().min(0).max(1).optional(),
+        /** "blur": the whole frame on a blurred copy of itself, not a crop. */
+        fit: z4.enum(["blur"]).optional()
       })).optional()
     })).mutation(async ({ input, ctx }) => {
       const owned = await getClipsByUser(ctx.user.id);
@@ -6179,7 +6233,7 @@ async function sweepAnalysisCopies(maxAgeMs = 4 * 60 * 60_000) {
   }
   if (removed) console.log(`[Media] Removed ${removed} old visual-analysis cop${removed === 1 ? "y" : "ies"}`);
 }
-export { appRouter, translateClipCaptions };
+export { appRouter, translateClipCaptions, buildCropFilter, normaliseSegments, renderClipFromHostedNow };
 
 if (process.argv[1] && fs7.existsSync(process.argv[1]) && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
   startServer().catch(error => {

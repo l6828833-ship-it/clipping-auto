@@ -8,7 +8,7 @@ import { formatTime, parseYouTubeId } from "@/lib/videoSource";
 import {
   type Crop, type Ease, type FramingSegment, EASES, EASE_LABELS,
   materialiseSegments, splitSegmentAt, insertZoomAt, trimSegmentEdge, shiftSegment,
-  removeSegmentAt, setSegmentKeyframe, setSegmentMoving, setSegmentEase,
+  removeSegmentAt, setSegmentKeyframe, setSegmentMoving, setSegmentEase, setSegmentFit,
   chainToNext, hasJumpAfter, isAnimated, segmentTarget, framingAt,
   DEFAULT_ZOOM_LENGTH,
   segmentAt,
@@ -1147,6 +1147,8 @@ export function ClipTimeline({
       {/* ── Inspector: the selected framing section ──────────────────────── */}
       {selected && selectedSegment != null && (() => {
         const moving = isAnimated(selected);
+        /* The whole frame on a blurred backdrop, not a crop. */
+        const fitted = selected.fit === "blur";
         const active = editingKeyframe === "to" && moving
           ? segmentTarget(selected)
           : framingAt(selected, selected.start);
@@ -1176,15 +1178,29 @@ export function ClipTimeline({
                     onEditingKeyframeChange?.(wants ? "to" : "from");
                   }}
                   className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-bold transition-colors"
-                  style={moving === wants
+                  style={!fitted && moving === wants
                     ? { background: "var(--cobalt)", color: "white" }
                     : { background: "var(--secondary)", color: "var(--muted-foreground)" }}
                 >
                   {wants ? <><TrendingUp className="w-3 h-3" /> Move</> : <>Hold</>}
                 </button>
               ))}
+              <button
+                onClick={() => {
+                  onSegmentsChange(setSegmentFit(list, selectedSegment, !fitted));
+                  onEditingKeyframeChange?.("from");
+                }}
+                title="Show the whole frame on a blurred copy of itself. For a shot with nobody to follow: a screen, a wide shot."
+                className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-bold transition-colors"
+                style={fitted
+                  ? { background: "var(--cobalt)", color: "white" }
+                  : { background: "var(--secondary)", color: "var(--muted-foreground)" }}
+              >
+                <Maximize2 className="w-3 h-3" /> Whole frame
+              </button>
               <span className="text-[10px] text-muted-foreground ml-1">
-                {moving ? "The framing glides across this section." : "One fixed framing for this section."}
+                {fitted ? "The whole frame, on a blurred backdrop."
+                  : moving ? "The framing glides across this section." : "One fixed framing for this section."}
               </span>
             </div>
 

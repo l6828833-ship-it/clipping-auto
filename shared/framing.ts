@@ -27,7 +27,17 @@ export interface FramingSegment extends Crop {
   easeFrom?: number;
   /** Progress window end (0-1). */
   easeTo?: number;
+  /**
+   * "blur": the whole frame on a blurred copy of itself instead of a crop,
+   * for a shot with nobody to follow. The crop values are not used while it
+   * is set.
+   */
+  fit?: "blur";
 }
+
+/** Share of the 9:16 frame's height the picture takes on a blurred backdrop
+ * when its full width would give it less. The renderer's BLUR_FIT_HEIGHT. */
+export const BLUR_FIT_HEIGHT = 0.42;
 
 export const DEFAULT_ZOOM_LENGTH = 2;
 
@@ -185,6 +195,8 @@ export function removeSegmentAt(segments: FramingSegment[], idx: number): Framin
 export function setSegmentKeyframe(segments: FramingSegment[], idx: number, keyframe: "from" | "to", crop: Crop): FramingSegment[] {
   const copy = [...segments];
   const seg = { ...copy[idx] };
+  /* Framing a section by hand takes it off the blurred backdrop. */
+  delete seg.fit;
   if (keyframe === "from") {
     seg.zoom = crop.zoom;
     seg.offsetX = crop.offsetX;
@@ -200,10 +212,26 @@ export function setSegmentKeyframe(segments: FramingSegment[], idx: number, keyf
 export function setSegmentMoving(segments: FramingSegment[], idx: number, moving: boolean): FramingSegment[] {
   const copy = [...segments];
   const seg = { ...copy[idx] };
+  delete seg.fit;
   if (moving && !seg.to) {
     seg.to = { zoom: seg.zoom, offsetX: seg.offsetX, offsetY: seg.offsetY };
   } else if (!moving) {
     delete seg.to;
+  }
+  copy[idx] = seg;
+  return copy;
+}
+
+/** Show a segment whole on a blurred backdrop (`on`), or crop it again. */
+export function setSegmentFit(segments: FramingSegment[], idx: number, on: boolean): FramingSegment[] {
+  const copy = [...segments];
+  const seg = { ...copy[idx] };
+  if (on) {
+    seg.fit = "blur";
+    /* Nothing moves: the whole frame is already in view. */
+    delete seg.to;
+  } else {
+    delete seg.fit;
   }
   copy[idx] = seg;
   return copy;

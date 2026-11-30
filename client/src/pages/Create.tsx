@@ -1455,6 +1455,7 @@ function StepSubtitles({
                 key={clip?.id}
                 src={hostedUrl}
                 framing={previewFraming}
+                fit={planSegment && !planSegment.dual ? planSegment.fit : undefined}
                 startTime={(clip?.startTime ?? 0) - hostedOffset}
                 endTime={(clip?.endTime ?? 0) - hostedOffset}
                 className="w-full shadow-2xl"

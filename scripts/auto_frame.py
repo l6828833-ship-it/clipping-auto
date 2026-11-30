@@ -21,8 +21,15 @@ the editor's timeline stores):
 When two people share a shot, the automatic crop widens to include both.
 
 A shot where the subject holds still gets one fixed crop. A shot where the
-subject moves gets a chain of short panning pieces that follow them. A shot
-with no face keeps the centre crop.
+subject moves gets a chain of short panning pieces that follow them.
+
+A shot with nobody in it (a screen, a wide shot, a pitch) has no subject to
+keep, and a centre crop of it throws two thirds of the picture away on a
+guess. Such a shot is marked "fit": "blur": the renderer then shows the whole
+frame on a blurred copy of itself, the layout OpenShorts uses for these
+shots. A short one between two shots of people keeps the centre crop, so the
+picture does not change shape for a second and back. CLIP_MAKER_BLUR_FIT=0
+turns this off.
 
 Needs numpy and onnxruntime, and ffmpeg (CLIP_MAKER_FFMPEG or PATH).
 """
@@ -49,6 +56,9 @@ SPEAK_MIN = 1.2        # mouth movement (luma units) below this is not speech
 SPEAK_LEAD = 1.35      # how much more a second person must move to take the shot
 SPEAK_CONFIRM = 1.0    # seconds they must keep that lead
 SPEAK_HOLD = 2.0       # shortest time on one person
+FIT_EMPTY = 0.9        # share of a shot's frames with no face, for the shot to count as empty
+FIT_MIN_SHOT = 2.0     # seconds; a shorter empty shot among shots of people keeps the crop
+FEW_FACES = 0.15       # below this share of frames with a face, the clip has nobody in it
 
 
 def read_frames(video, start, duration, width, height, detail=1, crop=None):
@@ -345,6 +355,22 @@ def calm(pieces):
         elif before and "to" not in before and length(before) >= need + 0.3:
             piece["start"] = before["end"] = round(piece["start"] - need, 2)
     return merged
+
+
+def shows_whole(empty_share, seconds, coverage, after_fit):
+    """Whether a shot with nobody to follow is shown whole on a blurred
+    backdrop rather than centre-cropped.
+
+    `empty_share` is the share of its frames with no face at all, `coverage`
+    the share of the whole clip's frames with one. A shot that is empty is
+    shown whole when it is long enough to be worth changing the layout for,
+    when it continues a stretch already shown that way (`after_fit`), or
+    when the clip has nobody in it anywhere. A short empty cutaway between
+    two shots of people keeps the crop: the picture changing shape for a
+    second and back is worse than a cropped cutaway."""
+    if empty_share < FIT_EMPTY:
+        return False
+    return coverage < FEW_FACES or seconds >= FIT_MIN_SHOT or after_fit
 
 
 def load_detector():
@@ -747,6 +773,10 @@ def main():
     def t(index):
         return round(min(duration, index / SAMPLE_FPS), 2)
 
+    coverage = sum(1 for faces in found if faces) / total
+    # Whether shots with nobody in them are shown whole on a blurred backdrop.
+    blur_fit = not dual_mode and kept < 0.98 and os.environ.get("CLIP_MAKER_BLUR_FIT") != "0"
+
     segments = []
     for a, b in bounds:
         seen = [c for c in centres[a:b] if c is not None]
@@ -763,7 +793,16 @@ def main():
             continue
         path = fill(smooth(centres[a:b])) if len(seen) >= max(2, 0.25 * (b - a)) else None
         if path is None:
-            segments.append({**base, "offsetX": 0})
+            empty_share = sum(1 for faces in found[a:b] if not faces) / (b - a)
+            after_fit = bool(segments) and segments[-1].get("fit") == "blur" and abs(segments[-1]["end"] - base["start"]) < 0.05
+            if blur_fit and shows_whole(empty_share, base["end"] - base["start"], coverage, after_fit):
+                if after_fit:
+                    # One stretch, however many camera cuts it holds.
+                    segments[-1]["end"] = base["end"]
+                else:
+                    segments.append({**base, "offsetX": 0, "fit": "blur"})
+            else:
+                segments.append({**base, "offsetX": 0})
             continue
         # A virtual camera with a dead zone: it holds still while the subject
         # stays near the middle of the crop and glides to re-centre only when
@@ -795,7 +834,6 @@ def main():
             i = j
         segments.extend(calm(pieces))
 
-    coverage = sum(1 for faces in found if faces) / total
     json.dump({"segments": segments, "faceCoverage": round(coverage, 3), "shots": len(bounds),
                "speakerChanges": len(speaker_cuts), **({"gaming": gaming} if gaming else {})}, sys.stdout)
 

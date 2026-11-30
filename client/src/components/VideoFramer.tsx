@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Maximize2, RotateCcw, ZoomIn, Play, Pause, Volume2, VolumeX } from "lucide-react";
 import { VIDEO_STYLES, type GamingSplit, type SourceRegion } from "@shared/video-styles.mjs";
+import { BLUR_FIT_HEIGHT } from "@shared/framing";
 import { previewMediaUrl } from "@/lib/previewMedia";
 
 /**
@@ -427,9 +428,15 @@ export function CropView({
   barColor = "#000000",
   skip,
   look,
+  fit,
 }: {
   src: string;
   framing: Framing;
+  /**
+   * "blur": show the whole frame on a blurred copy of itself instead of the
+   * crop in `framing`, as the export does for a section marked that way.
+   */
+  fit?: "blur" | null;
   onChange?: (next: Framing) => void;
   startTime?: number | null;
   endTime?: number | null;
@@ -484,6 +491,7 @@ export function CropView({
   const videoRef = useRef<HTMLVideoElement>(null);
   const lowerRef = useRef<HTMLVideoElement>(null);
   const gameplayRef = useRef<HTMLCanvasElement>(null);
+  const backdropRef = useRef<HTMLCanvasElement>(null);
   const boxRef = useRef<HTMLDivElement>(null);
   const dragRef = useRef<{ x: number; y: number; ox: number; oy: number } | null>(null);
   const styleSplit = look ? (VIDEO_STYLES as Record<string, { split?: string }>)[look.style]?.split : undefined;
@@ -556,6 +564,59 @@ export function CropView({
       video.removeEventListener("seeked", draw);
     };
   }, [gameplay, src]);
+  /* The whole frame on a blurred backdrop. Only for a source wider than the
+   * frame, and never in a split-screen style (even on a stretch of it that
+   * is not split), like the renderer. */
+  const blurFit = fit === "blur" && !styleSplit && natural.w / Math.max(1, natural.h) > TARGET_ASPECT * 1.02;
+  // The backdrop is the same decoded frame, drawn small and blurred by CSS:
+  // a second player for it could drift from the picture in front.
+  useEffect(() => {
+    const video = videoRef.current;
+    const canvas = backdropRef.current;
+    const ctx = canvas?.getContext("2d");
+    if (!blurFit || !video || !canvas || !ctx) return;
+
+    const draw = () => {
+      if (video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA || !video.videoWidth) return;
+      const width = 96;
+      const height = Math.max(2, Math.round(width * video.videoHeight / video.videoWidth));
+      if (canvas.width !== width) canvas.width = width;
+      if (canvas.height !== height) canvas.height = height;
+      ctx.drawImage(video, 0, 0, width, height);
+    };
+
+    let stopFrames;
+    if (typeof video.requestVideoFrameCallback === "function") {
+      let id = 0;
+      const frame = () => {
+        draw();
+        id = video.requestVideoFrameCallback(frame);
+      };
+      id = video.requestVideoFrameCallback(frame);
+      stopFrames = () => video.cancelVideoFrameCallback(id);
+    } else {
+      let id = 0;
+      const frame = () => {
+        draw();
+        id = video.paused ? 0 : requestAnimationFrame(frame);
+      };
+      const startFrames = () => { if (!id) frame(); };
+      video.addEventListener("playing", startFrames);
+      startFrames();
+      stopFrames = () => {
+        video.removeEventListener("playing", startFrames);
+        cancelAnimationFrame(id);
+      };
+    }
+    draw();
+    video.addEventListener("loadeddata", draw);
+    video.addEventListener("seeked", draw);
+    return () => {
+      stopFrames();
+      video.removeEventListener("loadeddata", draw);
+      video.removeEventListener("seeked", draw);
+    };
+  }, [blurFit, src]);
   const previewErrorRef = useRef(onPreviewError);
   useEffect(() => { previewErrorRef.current = onPreviewError; }, [onPreviewError]);
   useEffect(() => setMediaState("loading"), [src]);
@@ -696,11 +757,19 @@ export function CropView({
       slackY: Math.abs(1 - heightFrac) / 2,
     };
   };
+  /* The picture of a blurred-backdrop section: as tall as the renderer makes
+   * it (blurFitFilter), centred, its sides cut where it is wider than the box. */
+  const placeWhole = () => {
+    const aspect = natural.w / Math.max(1, natural.h);
+    const heightFrac = Math.min(1, Math.max(BLUR_FIT_HEIGHT, TARGET_ASPECT / aspect));
+    const widthFrac = heightFrac * aspect / TARGET_ASPECT;
+    return { widthFrac, heightFrac, leftFrac: (1 - widthFrac) / 2, topFrac: (1 - heightFrac) / 2, slackX: 0, slackY: 0 };
+  };
   const top = pair?.top, low = pair?.bottom;
   const layout = useMemo(
-    () => place(top ?? framing, !!splitKind, !!top),
+    () => (blurFit ? placeWhole() : place(top ?? framing, !!splitKind, !!top)),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [natural, framing, splitKind, top?.zoom, top?.offsetX, top?.offsetY],
+    [natural, framing, splitKind, top?.zoom, top?.offsetX, top?.offsetY, blurFit],
   );
   const lowerLayout = useMemo(
     () => (low ? place(low, true, true) : null),
@@ -724,7 +793,7 @@ export function CropView({
     objectFit: "fill",
   });
   const visibleScale = gaming ? 1 : videoScale;
-  const canPan = !gaming && !!onChange && (layout.slackX > 0.0005 || layout.slackY > 0.0005);
+  const canPan = !gaming && !blurFit && !!onChange && (layout.slackX > 0.0005 || layout.slackY > 0.0005);
 
   const onPointerDown = (e: React.PointerEvent) => {
     if (!canPan) return;
@@ -802,6 +871,15 @@ export function CropView({
           top: `${((1 - visibleScale) / 2) * 100}%`,
         }}
       >
+      {blurFit && (
+        <canvas
+          ref={backdropRef}
+          aria-hidden
+          className="absolute inset-0 w-full h-full pointer-events-none"
+          /* Enlarged a little so the blur's faded edge falls outside the box. */
+          style={{ objectFit: "cover", filter: "blur(16px) brightness(0.86)", transform: "scale(1.2)" }}
+        />
+      )}
       {/*
         Scale the video so the crop region exactly fills this box. The computed
         width/height preserve the source aspect ratio by construction, so no

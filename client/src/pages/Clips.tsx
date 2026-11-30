@@ -198,7 +198,7 @@ function ClipEditorModal({
 
   /** AI reframing: the server follows the speaker's face and returns a framing timeline. */
   const autoFrame = trpc.clips.autoFrame.useMutation({
-    onSuccess: (data: { found: boolean; segments: TimelineSegment[]; shots: number; reason: string | null }) => {
+    onSuccess: (data: { found: boolean; segments: TimelineSegment[]; shots: number; reason: string | null; fitted?: number }) => {
       if (!data.found) {
         toast.info(data.reason ? `Nothing to reframe: ${data.reason}.` : "No face was found in this clip, so the framing was left as it is.");
         return;
@@ -206,7 +206,14 @@ function ClipEditorModal({
       setFraming({ zoom: 1, offsetX: 0, offsetY: 0 });
       setSegments(data.segments);
       setSelectedSegment(null);
-      toast.success(`Framing now follows the speaker across ${data.shots} shot${data.shots === 1 ? "" : "s"}.`);
+      /* Stretches with nobody in them are shown whole on a blurred backdrop. */
+      const whole = data.fitted ?? 0;
+      if (whole > 0 && whole === data.segments.length) {
+        toast.success("Nobody to follow in this clip, so it shows the whole frame on a blurred backdrop. Select a section to crop it instead.");
+      } else {
+        toast.success(`Framing now follows the speaker across ${data.shots} shot${data.shots === 1 ? "" : "s"}.${whole > 0
+          ? ` ${whole} stretch${whole === 1 ? "" : "es"} with nobody in ${whole === 1 ? "it shows" : "them show"} the whole frame on a blurred backdrop.` : ""}`);
+      }
     },
     onError: (err: { message: string }) => toast.error(err.message),
   });
@@ -501,6 +508,17 @@ function ClipEditorModal({
     selectedSegment, editingKeyframe,
   ]);
 
+  /** Whether the section in view is shown whole on a blurred backdrop
+   * instead of cropped. Follows the same section `activeFraming` does. */
+  const activeFit = useMemo(() => {
+    const list = materialiseSegments(segments, duration, framing);
+    if (previewTime != null) {
+      const idx = segmentAt(list, previewTime + hostedOffset - start);
+      if (idx != null) return list[idx].fit;
+    }
+    return selectedSegment != null ? list[selectedSegment]?.fit : undefined;
+  }, [segments, duration, framing, previewTime, hostedOffset, start, selectedSegment]);
+
   /**
    * What the preview plays: just the selected section, so its movement can be
    * watched on its own, otherwise the whole clip.
@@ -598,6 +616,7 @@ function ClipEditorModal({
                   src={hostedUrl}
                   onPreviewError={() => setFailedPreview(hostedUrl)}
                   framing={planSegment && !planSegment.dual ? framingAt(planSegment, playhead) : activeFraming}
+                  fit={planSegment ? undefined : activeFit}
                   onChange={applyFraming}
                   startTime={previewSpan.start - hostedOffset}
                   endTime={previewSpan.end - hostedOffset}
