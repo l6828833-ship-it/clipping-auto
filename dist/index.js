@@ -22,7 +22,9 @@ import { registerNativeYouTube } from "../server/native-youtube.mjs";
 import { readSupabaseAuthConfig, registerSupabaseAuth } from "../server/supabase-auth.mjs";
 import { GroqTranscriptionError, groqWords, speechProvider, transcriptionKeywords } from "../server/hosted-stt.mjs";
 import { readMediaEvidence, hostedAnalysisSlice, frameContent, frameReaction, reactionContent, MEDIA_EDITOR_RULES, verifyVisualHighlights, withinBudget } from "../server/media-evidence.mjs";
-import { downloadWithYouTubeWorker, registerYouTubeWorker, workerLink, workerTakesLinks, youtubeWorkerAlive } from "../server/youtube-worker.mjs";
+import { downloadWithYouTubeWorker, kickListFromWorker, registerYouTubeWorker, workerLink, workerTakesLinks, youtubeWorkerAlive } from "../server/youtube-worker.mjs";
+import { findKickStream, KickError } from "../server/kick.mjs";
+import { kickChannel, kickRecording, kickRecordingName } from "../shared/kick.mjs";
 import { fetchToFile, removeStored, signedLink, storageEnabled, storedInfo, storeFile, streamStoredMedia } from "../server/object-storage.mjs";
 import { pipeline as nodePipeline } from "node:stream/promises";
 
@@ -1518,10 +1520,14 @@ async function getVideoInfo(url, signal) {
     throw new Error(redactDownloadError(String(error.stderr || error.message)));
   }
   const info = JSON.parse(stdout.trim());
+  /* The recording of a Kick stream is a bare playlist: yt-dlp can only call
+   * it "master". It is named after the minute the stream began unless the
+   * page sent the stream's own title along (transcribeSource). */
+  const recording = kickRecording(source);
   return {
-    title: info.title ?? "Untitled",
+    title: recording ? kickRecordingName(recording.startedAt) : info.title ?? "Untitled",
     duration: info.duration ?? 0,
-    uploader: info.uploader ?? "Unknown",
+    uploader: recording ? "" : info.uploader ?? "Unknown",
     thumbnail: info.thumbnail ?? "",
     description: info.description ?? "",
     language: /^[a-z]{2,3}(?:-[a-z]{2})?$/i.test(info.language ?? "") ? info.language.toLowerCase() : "auto"
@@ -1549,7 +1555,10 @@ async function downloadSourceAudio(url, tmpDir, language, onTranscribing, signal
   };
   let mediaPath;
   try {
-    mediaPath = await download("source-audio", "bestaudio/best");
+    /* Kick and Twitch have no stream of sound alone. "best" there is the
+     * 1080p picture, gigabytes for a long stream; the smallest picture
+     * carries the same sound in a twentieth of that. */
+    mediaPath = await download("source-audio", workerLink(url) ? "ba/w[acodec!=none]/w" : "bestaudio/best");
   } catch (error) {
     signal?.throwIfAborted();
     if (!youtubeSourceId(url) || !/403|429|forbidden|format|SABR|sign in|download video data|fragment/i.test(error.message)) throw error;
@@ -1652,10 +1661,27 @@ var sourceTranscriptionInput = z.object({
   url: z.string().url("Invalid URL"),
   language: captionLanguageInput,
   allowSpeechToText: z.boolean().default(true),
-  analysisRange: analysisRangeInput.optional()
+  analysisRange: analysisRangeInput.optional(),
+  /* What Kick says about a stream whose recording `url` is: the recording
+   * itself is a bare playlist with no title, channel or language. Used for
+   * such a recording only (extract.kickStream supplies them to the page). */
+  sourceTitle: z.string().max(512).optional(),
+  sourceChannel: z.string().max(200).optional(),
+  sourceLanguage: z.string().regex(/^[a-z]{2,3}(?:-[a-z]{2})?$/i).optional()
 });
 async function transcribeSource(input, reportStage = () => {}, { signal, reportMetadata = () => {}, reportProgress = () => {} } = {}) {
   const url = assertSafeUrl(input.url);
+  /* A channel's page is not a video. Create swaps it for the stream's
+   * recording before it gets here (extract.kickStream); a copy of the page
+   * loaded before that existed has not, and other pages take videos only. */
+  if (kickChannel(url)) {
+    throw new TRPCError2({ code: "BAD_REQUEST", message: "That link is a Kick channel, not a video. Paste it under Create, which opens the channel’s stream (reload the page first if it was open already), or paste the link of one stream from the channel’s Videos tab." });
+  }
+  const recording = kickRecording(url);
+  const named = recording ? {
+    title: input.sourceTitle?.trim() || kickRecordingName(recording.startedAt),
+    uploader: input.sourceChannel?.trim() || "",
+  } : null;
   let meta = { title: "Untitled", duration: 0, uploader: "" };
   let language = input.language;
   try {
@@ -1668,6 +1694,10 @@ async function transcribeSource(input, reportStage = () => {}, { signal, reportM
     if (/unsupported url|is not a valid url|unable to download webpage/i.test(error.message)) {
       throw new TRPCError2({ code: "BAD_REQUEST", message: "Enter a public video link that Clip Maker can open." });
     }
+  }
+  if (named) {
+    Object.assign(meta, named);
+    if (language === "auto" && input.sourceLanguage) language = input.sourceLanguage.toLowerCase();
   }
 
   let analysisRange;
@@ -1732,6 +1762,8 @@ async function transcribeSource(input, reportStage = () => {}, { signal, reportM
         if (typeof title === "string" && title) meta.title = title.slice(0, 512);
         if (Number.isFinite(duration) && duration > 0) meta.duration = duration;
         if (typeof uploader === "string") meta.uploader = uploader.slice(0, 512);
+        /* The download names a Kick recording "master" too. */
+        if (named) Object.assign(meta, named);
         if (language === "auto" && /^[a-z]{2,3}(?:-[a-z]{2})?$/i.test(sourceLanguage ?? "")) language = sourceLanguage;
         reportMetadata(result("none"));
         if (download.metadata.transcript) {
@@ -1801,6 +1833,8 @@ async function transcribeSource(input, reportStage = () => {}, { signal, reportM
 var sourceTranscriptionJobs = new Map();
 /* extract.previewStream answers, by link. */
 const previewStreams = new Map();
+/* extract.kickStream answers, by channel. */
+const kickStreams = new Map();
 var runningSourceTranscriptions = 0;
 /* A fixed 20-minute limit failed long videos that were transcribing fine,
  * just slowly. Instead a job fails when it stops moving for 10 minutes (no
@@ -1853,6 +1887,10 @@ var extractRouter = router({
   previewStream: protectedProcedure.input(z.object({ url: z.string().url() })).query(async ({ input }) => {
     const url = assertSafeUrl(input.url);
     if (youtubeSourceId(url)) return null;
+    /* The recording of a Kick stream is the stream to play: nothing to look
+     * up. Its length is whatever the playlist holds when the player opens it. */
+    const recording = kickRecording(url);
+    if (recording) return { url: recording.url, duration: 0, hls: true };
     const known = previewStreams.get(url);
     if (known && known.expires > Date.now()) return known.value;
     let value = null;
@@ -1875,6 +1913,29 @@ var extractRouter = router({
     if (previewStreams.size >= 200) previewStreams.delete(previewStreams.keys().next().value);
     previewStreams.set(url, { value, expires: Date.now() + (value ? 10 : 1) * 60_000 });
     return value;
+  }),
+  /**
+   * The stream behind a Kick channel link (kick.com/name): the one on air,
+   * as far as it has been recorded, or the channel's last one. Null for any
+   * other link. The page then works on `url`, the recording, as it would on
+   * a video link: Kick writes it while the stream runs, about a minute
+   * behind, so a stream can be clipped before it ends.
+   */
+  kickStream: protectedProcedure.input(z.object({ url: z.string().url() })).query(async ({ input }) => {
+    const channel = kickChannel(input.url);
+    if (!channel) return null;
+    const known = kickStreams.get(channel);
+    if (known && known.expires > Date.now()) return known.value;
+    try {
+      const value = await findKickStream(channel, { fromWorker: (name) => kickListFromWorker(name) });
+      /* Briefly, for a link that is typed, pasted and corrected. */
+      if (kickStreams.size >= 200) kickStreams.delete(kickStreams.keys().next().value);
+      kickStreams.set(channel, { value, expires: Date.now() + 20_000 });
+      return value;
+    } catch (error) {
+      if (error instanceof KickError) throw new TRPCError2({ code: "BAD_REQUEST", message: error.message });
+      throw error;
+    }
   }),
   startTranscription: protectedProcedure.input(sourceTranscriptionInput.extend({
     quickImport: z.boolean().default(false)

@@ -29,7 +29,11 @@ export function useSourceTranscription() {
   const { client } = sourceTrpc.useUtils();
 
   async function transcribe(
-    input: { url: string; language: string; allowSpeechToText: boolean; quickImport?: boolean; analysisRange?: AnalysisRange },
+    input: {
+      url: string; language: string; allowSpeechToText: boolean; quickImport?: boolean; analysisRange?: AnalysisRange;
+      /** For the recording of a Kick stream, which carries no name of its own. */
+      sourceTitle?: string; sourceChannel?: string; sourceLanguage?: string;
+    },
     onStage?: (stage: SourceTranscriptionStage) => void,
     onJob?: (id: string) => void,
   ): Promise<SourceTranscriptionResult> {

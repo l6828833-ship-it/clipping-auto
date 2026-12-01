@@ -6,7 +6,8 @@
  * server until Continue, and then the server fetches only the chosen part.
  * Elsewhere the app plays only media it hosts itself (see lib/videoSource);
  * this picker is the exception, since nothing is hosted yet at this point.
- * Other links (Vimeo, TikTok, …) get no preview; the time fields still work.
+ * Other page links (Kick, Twitch, Vimeo, …) are asked of the server, which
+ * finds a stream the browser can play; without one the time fields still work.
  *
  * The chosen part is the highlighted band on the timeline: drag its edges to
  * trim it, drag the band to move it, or play the video and mark the start and
@@ -127,13 +128,19 @@ export default function RangePicker(props: {
   end: number | null;
   maxLength: number;
   disabled?: boolean;
+  /** Raise to open the same link afresh: the recording of a stream that is
+   * still on air has grown since the player read it. */
+  version?: number;
   onChange: (start: number, end: number) => void;
+  /** The video's length in seconds, once the player knows it. */
+  onDuration?: (seconds: number) => void;
 }) {
   const source = rangePreviewSource(props.url);
   if (!source) return null;
-  if (source.kind === "page") return <PagePicker key={source.url} page={source.url} {...props} />;
+  const version = props.version ?? 0;
+  if (source.kind === "page") return <PagePicker key={`${source.url}#${version}`} page={source.url} {...props} />;
   /* A new link is a new player. */
-  return <Picker key={source.kind === "youtube" ? source.id : source.url} source={source} {...props} />;
+  return <Picker key={`${source.kind === "youtube" ? source.id : source.url}#${version}`} source={source} {...props} />;
 }
 
 /** A Kick, Twitch or other page link: the server finds the stream, which then
@@ -166,13 +173,14 @@ function PagePicker({ page, ...props }: { page: string } & Omit<Parameters<typeo
   return <Picker key={found.url} source={{ kind: "file", url: found.url, hls: found.hls, length: found.duration }} {...props} />;
 }
 
-function Picker({ source, start, end, maxLength, disabled, onChange }: {
+function Picker({ source, start, end, maxLength, disabled, onChange, onDuration }: {
   source: Source;
   start: number | null;
   end: number | null;
   maxLength: number;
   disabled?: boolean;
   onChange: (start: number, end: number) => void;
+  onDuration?: (seconds: number) => void;
 }) {
   const frameRef = useRef<HTMLDivElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
@@ -317,6 +325,29 @@ function Picker({ source, start, end, maxLength, disabled, onChange }: {
     return () => window.clearInterval(timer);
   }, [ready]);
 
+  /* The form learns the length too (it says when a full video is a long
+   * one, and opens a stream on air at its latest minutes). */
+  const tellLength = useRef(onDuration);
+  tellLength.current = onDuration;
+  useEffect(() => {
+    if (duration > 0) tellLength.current?.(duration);
+  }, [duration]);
+
+  /* A start set from outside the picker (typed, or "the latest ten minutes"
+   * of a stream) shows its frame, unless the video is playing. Not for
+   * YouTube, whose player starts playing when it is sent somewhere, and not
+   * for a start the picker chose itself: its own controls place the playhead. */
+  const ownStart = useRef<number | null>(null);
+  useEffect(() => {
+    const player = playerRef.current;
+    if (source.kind !== "file" || !ready || !player || player.playing() || ownStart.current === from) return;
+    if (Math.abs(player.time() - from) > 1) {
+      player.seek(from, true);
+      setNow(from);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [from, ready]);
+
   /* Once the length is known: keep the chosen part inside the video. */
   const known = duration > 0;
   useEffect(() => {
@@ -373,6 +404,7 @@ function Picker({ source, start, end, maxLength, disabled, onChange }: {
   };
   const choose = (a: number, b: number, keep: "start" | "end") => {
     const [x, y] = fit(a, b, keep);
+    ownStart.current = x;
     if (x !== latest.current.from || y !== latest.current.to) onChange(x, y);
     return [x, y] as const;
   };

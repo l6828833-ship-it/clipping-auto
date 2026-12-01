@@ -23,7 +23,11 @@ function workerToken() {
  * IDs. Only these: the worker runs on someone's own computer and network,
  * and must not be pointed at whatever address a user types. The worker
  * checks the same list (scripts/youtube-worker.mjs). */
-const LINK_HOSTS = new Set(["kick.com", "www.kick.com", "twitch.tv", "www.twitch.tv", "m.twitch.tv", "clips.twitch.tv"]);
+const LINK_HOSTS = new Set([
+  "kick.com", "www.kick.com", "twitch.tv", "www.twitch.tv", "m.twitch.tv", "clips.twitch.tv",
+  /* The recording of a Kick stream, which a channel link is turned into (server/kick.mjs). */
+  "stream.kick.com",
+]);
 
 /** The link as the worker may fetch it, or null when it is not allowed. */
 export function workerLink(url) {
@@ -41,6 +45,36 @@ export function workerLink(url) {
 let workerTakesLinksAt = 0;
 export function workerTakesLinks() {
   return Date.now() - workerTakesLinksAt <= 60_000;
+}
+/* The same for looking up a Kick channel's streams ("kick" on /claim). */
+let workerListsKickAt = 0;
+
+/**
+ * A Kick channel's list of streams, read by the worker. For a server whose
+ * own request Kick turns away, which a hosting provider's address can be
+ * where the worker's home connection is not. Null when no worker that can do
+ * this is polling. The worker takes one job at a time, so behind a long
+ * transcription this gives up after 20 seconds.
+ */
+export function kickListFromWorker(channel, { signal } = {}) {
+  signal?.throwIfAborted();
+  if (!/^[a-z0-9_-]{2,40}$/.test(channel) || !workerToken() || !polledRecently() || Date.now() - workerListsKickAt > 60_000) return Promise.resolve(null);
+  if (jobs.size >= 8) return Promise.resolve(null);
+  const id = randomUUID();
+  return new Promise((resolve, reject) => {
+    const finish = (error, list) => {
+      clearTimeout(timeout);
+      signal?.removeEventListener("abort", cancel);
+      jobs.delete(id);
+      if (error) reject(error);
+      else resolve(Array.isArray(list) ? list : null);
+    };
+    const cancel = () => finish(signal.reason);
+    const timeout = setTimeout(() => finish(new Error("The download worker was busy.")), 20_000);
+    jobs.set(id, { kind: "kick-list", channel, finish, touch: () => {}, state: "waiting" });
+    signal?.addEventListener("abort", cancel, { once: true });
+    for (const waiter of waiters) if (waiter()) break;
+  });
 }
 
 /* Workers that ask for it are held open on /claim until a job arrives (up to
@@ -69,7 +103,7 @@ export async function downloadWithYouTubeWorker(videoId, destination, { kind = "
   const link = !videoId && sourceUrl ? workerLink(sourceUrl) : null;
   if (link && !(kind === "audio" && range && workerTakesLinks())) return null;
   if (!(link || /^[A-Za-z0-9_-]{11}$/.test(videoId ?? "")) || !workerToken() || (!polledRecently() && !jobs.size)) return null;
-  if (jobs.size >= 4) throw new Error("The YouTube download worker is busy. Try again shortly.");
+  if ([...jobs.values()].filter((job) => job.kind !== "kick-list").length >= 4) throw new Error("The YouTube download worker is busy. Try again shortly.");
 
   const id = randomUUID();
   return new Promise((resolve, reject) => {
@@ -102,10 +136,11 @@ export async function downloadWithYouTubeWorker(videoId, destination, { kind = "
 }
 
 /** Claims the oldest waiting job; returns what the worker needs, or null. */
-function claimNextJob(takesLinks) {
+function claimNextJob({ links: takesLinks, kick: listsKick }) {
   for (const [id, job] of jobs) {
-    if (job.state !== "waiting" || (job.link && !takesLinks)) continue;
+    if (job.state !== "waiting" || (job.link && !takesLinks) || (job.kind === "kick-list" && !listsKick)) continue;
     job.state = "claimed";
+    if (job.kind === "kick-list") return { id, kind: job.kind, channel: job.channel };
     /* The 15 minutes count from the claim, not from when the job was
      * queued. The worker takes one job at a time, so a job that waited
      * behind others used to expire while it was still being downloaded,
@@ -154,9 +189,11 @@ export function registerYouTubeWorker(app) {
 
   app.post(`${prefix}/claim`, (req, res) => {
     lastPoll = Date.now();
-    const takesLinks = /\blinks\b/.test(req.get("x-clip-maker-features") ?? "");
-    if (takesLinks) workerTakesLinksAt = Date.now();
-    const job = claimNextJob(takesLinks);
+    const features = req.get("x-clip-maker-features") ?? "";
+    const can = { links: /\blinks\b/.test(features), kick: /\bkick\b/.test(features) };
+    if (can.links) workerTakesLinksAt = Date.now();
+    if (can.kick) workerListsKickAt = Date.now();
+    const job = claimNextJob(can);
     if (job) return res.json(job);
     /* Older workers give up on a request after 10 seconds, so only hold the
      * ones that say how long they will wait. */
@@ -166,7 +203,7 @@ export function registerYouTubeWorker(app) {
     const done = () => { clearTimeout(timer); waiters.delete(waiter); lastPoll = Date.now(); };
     const waiter = () => {
       if (res.writableEnded || res.destroyed) { done(); return false; }
-      const next = claimNextJob(takesLinks);
+      const next = claimNextJob(can);
       if (!next) return false;
       done();
       res.json(next);
@@ -205,6 +242,15 @@ export function registerYouTubeWorker(app) {
     return res.sendStatus(204);
   });
 
+  /* A Kick channel's streams (kickListFromWorker). */
+  app.post(`${prefix}/:id/list`, express.json({ limit: "1mb" }), (req, res) => {
+    const job = jobs.get(req.params.id);
+    if (job?.state !== "claimed") return unknownJob(req, res);
+    if (job.kind !== "kick-list" || !Array.isArray(req.body?.list)) return res.sendStatus(400);
+    job.finish(null, req.body.list);
+    return res.sendStatus(204);
+  });
+
   /* Timed words: about half a megabyte per hour of speech. */
   app.post(`${prefix}/:id/transcript`, express.json({ limit: "16mb" }), (req, res) => {
     const job = jobs.get(req.params.id);
@@ -221,6 +267,7 @@ export function registerYouTubeWorker(app) {
   app.put(`${prefix}/:id/media`, async (req, res) => {
     const job = jobs.get(req.params.id);
     if (job?.state !== "claimed") return unknownJob(req, res);
+    if (job.kind === "kick-list") return res.sendStatus(404);
     const expectedBytes = Number(req.get("content-length"));
     const mime = job.kind === "audio" ? "audio/mpeg" : "video/mp4";
     if (!req.is(mime) || !Number.isSafeInteger(expectedBytes) || expectedBytes < 1 || expectedBytes > maxBytes) {

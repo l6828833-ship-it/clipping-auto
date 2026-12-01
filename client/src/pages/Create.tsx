@@ -9,6 +9,7 @@ import SubtitleOverlay, {
 } from "@/components/SubtitleOverlay";
 import { captionAt, groupCaptionWords, type CaptionPresetId } from "@shared/captions.mjs";
 import { LONG_VIDEO_SECONDS, MAX_ANALYSIS_RANGE_SECONDS, parseAnalysisTime } from "@shared/analysis-range.mjs";
+import { kickChannel } from "@shared/kick.mjs";
 import {
   AI_VIDEO_STYLES, VIDEO_STYLES, allowsAutoGaming, montageCaptionStyle, punchIns,
   type GamingSplit, type OwnableCaptionField, type VideoLayout, type VideoStyleId,
@@ -26,7 +27,7 @@ import {
   Loader2, Play, Clock, FileVideo, Youtube,
   X, Palette, Save, Film, ArrowRight, ChevronRight, Zap,
   AlertCircle, RefreshCw, Wand2,
-  Captions, Globe2, ChevronDown,
+  Captions, Globe2, ChevronDown, Radio,
 } from "lucide-react";
 import type { TimelineWord } from "@/components/ClipTimeline";
 import { framingAt, segmentAt, type FramingSegment } from "@shared/framing";
@@ -184,6 +185,66 @@ function StepBar({ current, onGo }: { current: Step; onGo: (s: Step) => void }) 
   );
 }
 
+/** What the server found behind a Kick channel link (extract.kickStream). */
+type KickStream = {
+  /** The recording of the stream, which the rest of the app works on. */
+  url: string;
+  live: boolean;
+  title: string;
+  channel: string;
+  startedAt: number | null;
+  /** How much there is: for a stream on air, the time since it began. */
+  seconds: number;
+  language: string;
+};
+
+/** Says which stream a Kick channel link was turned into, or why none was. */
+function KickStreamCard({ channel, stream, error, looking, onRefresh }: {
+  channel: string; stream: KickStream | null; error: string; looking: boolean; onRefresh: () => void;
+}) {
+  const box = "rounded-xl border border-border px-3 py-2.5 text-xs";
+  if (!stream) {
+    if (looking) {
+      return (
+        <div className={`${box} flex items-center gap-2 text-muted-foreground`}>
+          <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" /> Looking for {channel}’s stream on Kick…
+        </div>
+      );
+    }
+    return (
+      <div className={`${box} flex items-start gap-2`}>
+        <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" style={{ color: "var(--coral)" }} />
+        <p className="flex-1 text-muted-foreground">{error || "This channel’s stream couldn’t be found."}</p>
+        <button type="button" onClick={onRefresh} className="shrink-0 font-semibold text-foreground underline-offset-2 hover:underline">Try again</button>
+      </div>
+    );
+  }
+  const began = stream.startedAt ? new Date(stream.startedAt).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" }) : "";
+  return (
+    <div className={`${box} space-y-1`}>
+      <div className="flex items-center gap-2">
+        {stream.live ? (
+          <span className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] font-black uppercase tracking-wide text-white" style={{ background: "#e5484d" }}>
+            <Radio className="h-3 w-3" /> Live
+          </span>
+        ) : (
+          <span className="rounded-md bg-secondary px-1.5 py-0.5 text-[10px] font-black uppercase tracking-wide text-muted-foreground">Last stream</span>
+        )}
+        <p className="min-w-0 flex-1 truncate text-sm font-bold text-foreground" dir="auto">{stream.title || `${channel} on Kick`}</p>
+        <button type="button" onClick={onRefresh} disabled={looking}
+          className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-border px-2 py-1 font-semibold text-foreground transition-colors hover:bg-secondary/60 disabled:opacity-40">
+          <RefreshCw className={`h-3 w-3 ${looking ? "animate-spin" : ""}`} /> {stream.live ? "Get the latest minutes" : "Check again"}
+        </button>
+      </div>
+      <p className="text-muted-foreground">
+        {stream.live
+          ? `${channel} is live${stream.seconds > 0 ? `, on air for ${fmt(stream.seconds)}` : ""}. Clips come from what has been streamed so far; Kick’s recording runs about a minute behind.`
+          : `${channel} isn’t streaming now. This is the last stream${began ? `, from ${began}` : ""}${stream.seconds > 0 ? ` (${fmt(stream.seconds)})` : ""}.`}
+      </p>
+    </div>
+  );
+}
+
 // ─── Step 1: Input with auto-extraction ──────────────────────────────────────
 function StepInput({ apiKey, layout, uploadSource, onLayoutChange, onNext }: {
   apiKey: string;
@@ -229,10 +290,31 @@ function StepInput({ apiKey, layout, uploadSource, onLayoutChange, onNext }: {
   const [videoMeta, setVideoMeta] = useState<{ title: string; duration: number; uploader: string } | null>(null);
   const [stageError, setStageError] = useState("");
   const [limitAnalysis, setLimitAnalysis] = useState(true);
+  /* A Kick channel link (kick.com/name) is not a video: it stands for the
+   * stream the channel has on air, or its last one. The server finds that
+   * stream's recording, and everything from here on works on the recording
+   * (`sourceUrl`) as it would on a video link. Kick writes the recording
+   * while the stream runs, so a stream can be clipped before it ends. */
+  const typedUrl = url.trim();
+  const channel = mode === "url" ? kickChannel(typedUrl) : null;
+  const [settledUrl, setSettledUrl] = useState("");
+  useEffect(() => {
+    /* Typing a link fires on every key; wait until it has settled. */
+    const timer = window.setTimeout(() => setSettledUrl(typedUrl), 500);
+    return () => window.clearTimeout(timer);
+  }, [typedUrl]);
+  // The precompiled backend does not expose a generated router type.
+  const kick = (trpc as any).extract.kickStream.useQuery({ url: settledUrl }, {
+    enabled: Boolean(channel) && settledUrl === typedUrl, staleTime: 15_000, retry: false, refetchOnWindowFocus: false,
+  });
+  const stream = channel && settledUrl === typedUrl ? (kick.data as KickStream | null | undefined) ?? null : null;
+  const sourceUrl = stream?.url ?? typedUrl;
+  /* Counts "Get the latest minutes": the player opens the recording again. */
+  const [streamRefreshes, setStreamRefreshes] = useState(0);
   /* The video's length once the player knows it. A full video may be any
    * length; a long one gets a note that it takes a while. */
   const [sourceLength, setSourceLength] = useState<{ url: string; seconds: number } | null>(null);
-  const knownLength = sourceLength?.url === url.trim() ? sourceLength.seconds : null;
+  const knownLength = sourceLength?.url === sourceUrl ? sourceLength.seconds : null;
   const longVideo = knownLength != null && knownLength > LONG_VIDEO_SECONDS;
   const [rangeStart, setRangeStart] = useState("0:00");
   const [rangeEnd, setRangeEnd] = useState("5:00");
@@ -246,6 +328,30 @@ function StepInput({ apiKey, layout, uploadSource, onLayoutChange, onNext }: {
       setTimedWords([]);
     }
     setStage("idle");
+  };
+  /** Chooses the last `minutes` of a video `length` seconds long. */
+  const chooseLatest = (minutes: number, length: number) => {
+    const end = Math.floor(length);
+    const chosen = { start: fmt(Math.max(0, end - minutes * 60)), end: fmt(end) };
+    setRangeStart(chosen.start);
+    setRangeEnd(chosen.end);
+    resetRangeResult();
+    return chosen;
+  };
+  /* A stream on air opens on its latest ten minutes: that is what someone
+   * clipping a live stream is after, and the picker would otherwise start
+   * three hours back at 0:00. Done once per time the recording is opened,
+   * and again while the player is still finding the recording's end (its
+   * first reading can be half a minute short), unless the part was changed
+   * by hand in between. */
+  const openedOnLatest = useRef<{ opened: string; start: string; end: string } | null>(null);
+  const learnLength = (seconds: number) => {
+    setSourceLength({ url: sourceUrl, seconds });
+    if (!stream?.live) return;
+    const opened = `${sourceUrl}#${streamRefreshes}`;
+    const before = openedOnLatest.current;
+    if (before?.opened === opened && (before.start !== rangeStart || before.end !== rangeEnd)) return;
+    openedOnLatest.current = { opened, ...chooseLatest(10, seconds) };
   };
   const fileRef = useRef<HTMLInputElement>(null);
   const utils = trpc.useUtils();
@@ -285,11 +391,16 @@ function StepInput({ apiKey, layout, uploadSource, onLayoutChange, onNext }: {
     setNoTranscript(false);
     try {
       const result = await transcribeSource({
-        url: url.trim(),
+        url: sourceUrl,
         language,
         allowSpeechToText: transcribeSpeech && !pasted,
         quickImport: true,
         analysisRange: limitAnalysis ? requestedRange : undefined,
+        /* A recording has no name of its own; Kick told us the stream's. */
+        ...(stream ? {
+          sourceTitle: stream.title || undefined, sourceChannel: stream.channel,
+          sourceLanguage: stream.language !== "auto" ? stream.language : undefined,
+        } : {}),
       }, setStage);
       const found: Found = {
         transcript: pasted || result.transcript,
@@ -332,7 +443,7 @@ function StepInput({ apiKey, layout, uploadSource, onLayoutChange, onNext }: {
     const videoResult = await createVideo.mutateAsync({
       title: name,
       sourceType: "url",
-      sourceUrl: url.trim(),
+      sourceUrl,
       transcript: found.transcript.trim() || undefined,
       duration: found.meta?.duration || undefined,
       transcriptWords: found.words.length > 0 ? found.words : undefined,
@@ -349,7 +460,7 @@ function StepInput({ apiKey, layout, uploadSource, onLayoutChange, onNext }: {
     onNext({
       videoId: videoResult.id,
       title: name,
-      url: url.trim(),
+      url: sourceUrl,
       sourceTitle: found.meta?.title ?? "",
       channel: found.meta?.uploader ?? "",
       transcript: found.transcript,
@@ -388,6 +499,10 @@ function StepInput({ apiKey, layout, uploadSource, onLayoutChange, onNext }: {
   const handleProceed = async () => {
     if (mode === "url") {
       if (!url.trim()) { toast.error("Please enter a video URL"); return; }
+      if (channel && !stream) {
+        toast.error(kick.error?.message ?? "Still looking for this channel’s stream. Try again in a moment.");
+        return;
+      }
       if (limitAnalysis && !requestedRange) return;
       /* Already read (a save that failed is simply tried again). */
       const found = stage === "done" ? foundSoFar() : await extract();
@@ -531,7 +646,12 @@ function StepInput({ apiKey, layout, uploadSource, onLayoutChange, onNext }: {
                 )}
               </div>
             </div>
-            <p className="text-xs text-muted-foreground">Supports YouTube, Vimeo, Twitter/X, TikTok, direct MP4 links, and 1000+ sites via yt-dlp.</p>
+            <p className="text-xs text-muted-foreground">Supports YouTube, Kick, Twitch, Vimeo, Twitter/X, TikTok, direct MP4 links, and 1000+ sites via yt-dlp. A Kick channel link (kick.com/name) opens the stream that is live now.</p>
+            {channel && (
+              <KickStreamCard channel={channel} stream={stream} error={kick.error?.message ?? ""}
+                looking={settledUrl !== typedUrl || kick.isFetching}
+                onRefresh={() => { setStreamRefreshes((n) => n + 1); void kick.refetch(); }} />
+            )}
             <p className="text-xs text-muted-foreground">For Moroccan videos, select Moroccan Darija. Auto-detect identifies Arabic but cannot reliably identify the dialect.</p>
             <fieldset className="space-y-2 rounded-xl border border-border px-3 py-3">
               <legend className="px-1 text-sm font-semibold">Analyze</legend>
@@ -556,9 +676,23 @@ function StepInput({ apiKey, layout, uploadSource, onLayoutChange, onNext }: {
                 <>
                   {/* Watch the video and pick the part, in the browser: the
                    * server downloads nothing until Continue. */}
-                  <RangePicker url={url} start={rangeFrom} end={rangeTo} maxLength={MAX_ANALYSIS_RANGE_SECONDS}
-                    onDuration={(seconds) => setSourceLength({ url: url.trim(), seconds })}
-                    onChange={(from, to) => { setRangeStart(fmt(from)); setRangeEnd(fmt(to)); resetRangeResult(); }} />
+                  {/* A channel link has nothing to play until its stream is found. */}
+                  {(!channel || stream) && (
+                    <RangePicker url={sourceUrl} version={streamRefreshes} start={rangeFrom} end={rangeTo} maxLength={MAX_ANALYSIS_RANGE_SECONDS}
+                      onDuration={learnLength}
+                      onChange={(from, to) => { setRangeStart(fmt(from)); setRangeEnd(fmt(to)); resetRangeResult(); }} />
+                  )}
+                  {stream?.live && knownLength != null && (
+                    <div className="flex flex-wrap items-center gap-2 text-xs">
+                      <span className="font-semibold text-muted-foreground">Latest</span>
+                      {[5, 10, 30, 60].filter((minutes, index) => index === 0 || knownLength > minutes * 30).map((minutes) => (
+                        <button key={minutes} type="button" onClick={() => chooseLatest(minutes, knownLength)}
+                          className="rounded-lg border border-border px-2.5 py-1.5 font-semibold text-foreground transition-colors hover:bg-secondary/60">
+                          {minutes === 60 ? "1 hour" : `${minutes} min`}
+                        </button>
+                      ))}
+                    </div>
+                  )}
                   <div className="grid grid-cols-2 gap-3">
                     <label className="text-xs font-semibold">Start time
                       <input value={rangeStart} onChange={e => { setRangeStart(e.target.value); resetRangeResult(); }}
@@ -702,7 +836,7 @@ function StepInput({ apiKey, layout, uploadSource, onLayoutChange, onNext }: {
         {/* The one button: read, transcribe and save, then on to the highlights. */}
         <button
           onClick={handleProceed}
-          disabled={createVideo.isPending || (mode === "upload" ? !file || !title.trim() : !url.trim() || (limitAnalysis && !requestedRange))}
+          disabled={createVideo.isPending || (mode === "upload" ? !file || !title.trim() : !url.trim() || Boolean(channel && !stream) || (limitAnalysis && !requestedRange))}
           className="w-full flex items-center justify-center gap-2 py-3.5 rounded-xl font-bold text-sm text-white transition-all hover:opacity-90 disabled:opacity-40 disabled:cursor-not-allowed glow-blue"
           style={{ background: "linear-gradient(135deg, var(--cobalt), oklch(0.55 0.22 270))" }}>
           {stage === "error" && mode === "url"

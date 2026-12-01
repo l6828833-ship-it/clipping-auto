@@ -99,7 +99,11 @@ async function transcribeHere(id, audioPath, language, seconds = 0) {
 /* Sites whose links this machine fetches besides YouTube IDs, the same list
  * as the server's (server/youtube-worker.mjs). Checked here as well: the
  * worker must not fetch arbitrary addresses on this network for the server. */
-const LINK_HOSTS = new Set(["kick.com", "www.kick.com", "twitch.tv", "www.twitch.tv", "m.twitch.tv", "clips.twitch.tv"]);
+const LINK_HOSTS = new Set([
+  "kick.com", "www.kick.com", "twitch.tv", "www.twitch.tv", "m.twitch.tv", "clips.twitch.tv",
+  /* The recording of a Kick stream: what the server makes of a channel link. */
+  "stream.kick.com",
+]);
 function allowedLink(value) {
   try {
     const link = new URL(value);
@@ -110,8 +114,36 @@ function allowedLink(value) {
   }
 }
 
-async function processJob({ id, videoId, url: jobLink, kind, range, analysisOnly, language, transcribe }) {
-  if (!/^[0-9a-f-]{36}$/i.test(id) || !["audio", "video"].includes(kind)) return;
+/**
+ * A Kick channel's list of streams, for a server that Kick turns away (a
+ * hosting provider's address can be, where this connection is not). Only
+ * this one address is fetched, built here from the channel's name.
+ */
+async function listKickStreams(id, channel) {
+  try {
+    if (!/^[a-z0-9_-]{2,40}$/.test(channel ?? "")) throw new Error("That is not a channel name.");
+    const response = await fetch(`https://kick.com/api/v2/channels/${channel}/videos`, {
+      headers: { Accept: "application/json" }, redirect: "error", signal: AbortSignal.timeout(15_000),
+    });
+    if (!response.ok) throw new Error(`Kick answered HTTP ${response.status}.`);
+    const list = await response.json();
+    if (!Array.isArray(list)) throw new Error("Kick sent no list.");
+    /* Only what the server reads; the full entries are ten times the size. */
+    const streams = list.slice(0, 20).map(({ source, is_live, session_title, start_time, created_at, duration, language }) =>
+      ({ source, is_live, session_title, start_time, created_at, duration, language }));
+    const sent = await request(`${id}/list`, { headers: { "Content-Type": "application/json" }, body: JSON.stringify({ list: streams }) });
+    if (!sent.ok) throw new Error(rejection("list of streams", sent.status));
+    console.log(`Sent the streams of the Kick channel ${channel}.`);
+  } catch (error) {
+    console.warn(`The Kick channel ${String(channel).slice(0, 40)} could not be listed:`, String(error.message).slice(0, 200));
+    await request(`${id}/failed`).catch(() => {});
+  }
+}
+
+async function processJob({ id, videoId, url: jobLink, kind, range, analysisOnly, language, transcribe, channel }) {
+  if (!/^[0-9a-f-]{36}$/i.test(id)) return;
+  if (kind === "kick-list") return listKickStreams(id, channel);
+  if (!["audio", "video"].includes(kind)) return;
   /* A Kick or Twitch link: only a part's audio (and transcript). */
   const link = jobLink ? allowedLink(jobLink) : null;
   if (jobLink && !(link && kind === "audio" && range)) {
@@ -325,8 +357,9 @@ let waitingForServer = false;
 for (;;) {
   try {
     /* The server holds the request until a job arrives, up to 20 seconds. */
-    /* "links": this worker also takes Kick and Twitch links (see LINK_HOSTS). */
-    const response = await request("claim", { headers: { "X-Clip-Maker-Wait": "20", "X-Clip-Maker-Features": "links" }, timeout: 35_000 });
+    /* "links": this worker also takes Kick and Twitch links (see LINK_HOSTS).
+     * "kick": and looks up a Kick channel's streams (listKickStreams). */
+    const response = await request("claim", { headers: { "X-Clip-Maker-Wait": "20", "X-Clip-Maker-Features": "links kick" }, timeout: 35_000 });
     if (response.status === 401 || response.status === 404) {
       if (!waitingForServer) console.warn("Waiting for the server to accept the worker token. Check the Rundploy runtime secret if this persists.");
       waitingForServer = true;
